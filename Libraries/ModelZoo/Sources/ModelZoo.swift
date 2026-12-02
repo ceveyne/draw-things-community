@@ -15,6 +15,8 @@ public struct ModelZoo: DownloadZoo {
     switch version {
     case .minimaxH3:
       return "MiniMax H3"
+    case .minimaxH3Image:
+      return "MiniMax H3 Image"
     case .longcatVideoAvatar1_5:
       return "LongCat-Video Avatar 1.5"
     case .v1:
@@ -2216,10 +2218,10 @@ public struct ModelZoo: DownloadZoo {
       version: .v1, defaultScale: 8, modifier: .editing, deprecated: true),
   ]
 
-  private static let builtinModelsAndAvailableSpecifications: (Set<String>, [Specification]) = {
+  private static func loadAvailableSpecifications() -> [Specification] {
     let jsonFile = filePathForModelDownloaded("custom.json")
     guard let jsonData = try? Data(contentsOf: URL(fileURLWithPath: jsonFile)) else {
-      return (Set(builtinSpecifications.map { $0.file }), builtinSpecifications)
+      return builtinSpecifications
     }
     let jsonDecoder = JSONDecoder()
     jsonDecoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -2228,23 +2230,21 @@ public struct ModelZoo: DownloadZoo {
         [FailableDecodable<Specification>].self, from: jsonData
       ).compactMap({ $0.value })
     else {
-      return (Set(builtinSpecifications.map { $0.file }), builtinSpecifications)
+      return builtinSpecifications
     }
 
     var availableSpecifications = builtinSpecifications
-    var builtinModels = Set(builtinSpecifications.map { $0.file })
     for specification in jsonSpecifications {
       if builtinModels.contains(specification.file) {
         availableSpecifications = availableSpecifications.filter { $0.file != specification.file }
       }
       availableSpecifications.append(specification)
     }
-    return (builtinModels, availableSpecifications)
-  }()
+    return availableSpecifications
+  }
 
-  private static let builtinModels: Set<String> = builtinModelsAndAvailableSpecifications.0
-  public static var availableSpecifications: [Specification] =
-    builtinModelsAndAvailableSpecifications.1
+  private static let builtinModels: Set<String> = Set(builtinSpecifications.map { $0.file })
+  public static var availableSpecifications: [Specification] = loadAvailableSpecifications()
 
   public static func availableSpecificationForTriggerWord(_ triggerWord: String) -> Specification? {
     let cleanupTriggerWord = String(triggerWord.lowercased().filter { $0.isLetter || $0.isNumber })
@@ -2291,6 +2291,18 @@ public struct ModelZoo: DownloadZoo {
       availableSpecifications.append(specification)
     }
     self.availableSpecifications = availableSpecifications
+  }
+
+  /// Read the custom specifications again, from where `externalUrls` points to now. Nothing else
+  /// can look up specifications at the same time.
+  public static func reloadCustomSpecifications() {
+    let availableSpecifications = loadAvailableSpecifications()
+    var specificationMapping = [String: Specification]()
+    for specification in availableSpecifications {
+      specificationMapping[specification.file] = specification
+    }
+    self.availableSpecifications = availableSpecifications
+    self.specificationMapping = specificationMapping
   }
 
   public static func appendCustomSpecification(_ specification: Specification) {
@@ -2891,7 +2903,7 @@ public struct ModelZoo: DownloadZoo {
       .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .flux2, .flux2_9b, .flux2_4b,
       .flux3_5b, .mossImage,
       .ltx2, .ltx2_3, .ernieImage, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-      .longcatVideoAvatar1_5, .minimaxH3:
+      .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
       return .u(conditionScale: 1000)
     }
   }
@@ -2909,7 +2921,7 @@ public struct ModelZoo: DownloadZoo {
       .cosmos2_5_2_9b, .ltx2,
       .ltx2_3,
       .seedvr2_3b,
-      .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3:
+      .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
       return .timestep
     case .svdI2v:
       return .noise
@@ -2947,7 +2959,7 @@ public struct ModelZoo: DownloadZoo {
       .mossImage, .ltx2,
       .ltx2_3,
       .ernieImage, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-      .longcatVideoAvatar1_5, .minimaxH3:
+      .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
       return .rf(.init(sigmaMin: 0, sigmaMax: 1, conditionScale: 1_000))
     }
   }
@@ -2961,7 +2973,7 @@ public struct ModelZoo: DownloadZoo {
     case .v1, .v2, .svdI2v, .ssd1b, .sdxlBase, .sdxlRefiner, .kandinsky21, .wurstchenStageB,
       .wurstchenStageC, .sd3, .sd3Large:
       return 77
-    case .pixart, .minimaxH3:
+    case .pixart, .minimaxH3, .minimaxH3Image:
       return 0
     case .auraflow:
       return 256
@@ -3032,6 +3044,22 @@ public struct ModelZoo: DownloadZoo {
           1.9131449, 1.5695245, 1.6943659, 1.8318421, 1.5540638, 1.9344931, 1.5991982,
           1.718046, 1.630722, 1.8661226, 1.5613768,
         ]
+      )
+    case .minimaxH3Image:
+      // The image VAE keeps the H3 latent statistics.
+      return (
+        [
+          0.85809034, -0.96065915, 1.066164, -0.50903255, -0.2727582, -1.3675414,
+          -0.2553255, -0.26907554, -0.5376841, -0.04640973, 0.66573703, 0.19690128,
+          -0.5460608, -0.4035342, -0.23683025, 0.25928453, -0.30133945, 0.21134199,
+          -1.1206849, 0.35819334, -0.042251438, 0.260483, 0.22864093, 0.7056032,
+        ],
+        [
+          1.2223774, 1.2767264, 1.6831775, 1.7549455, 1.5636216, 2.1941435,
+          0.9653138, 1.0569886, 0.8419489, 0.7729953, 1.8955938, 0.94684184,
+          0.79968095, 0.449889, 0.71974, 0.6936293, 2.961095, 2.76942,
+          3.0496185, 2.1088054, 3.2762263, 3.1627357, 2.2816813, 2.6127844,
+        ], 1, nil, nil, nil
       )
     case .wurstchenStageC, .wurstchenStageB:
       return (nil, nil, 2.32558139535, nil, nil, nil)
@@ -3416,7 +3444,8 @@ public struct ModelZoo: DownloadZoo {
     case .v1, .v2, .kandinsky21, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC,
       .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b,
       .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage,
-      .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .cosmos2_5_2b,
+      .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .minimaxH3Image,
+      .cosmos2_5_2b,
       .cosmos2_5_2_9b, .ideogram4,
       .krea2,
       .ltx2, .ltx2_3,
@@ -3433,7 +3462,7 @@ public struct ModelZoo: DownloadZoo {
     case .v1, .v2, .svdI2v, .ssd1b, .sdxlBase, .sdxlRefiner, .pixart, .auraflow, .kandinsky21,
       .wurstchenStageC, .wurstchenStageB, .sd3, .sd3Large, .flux1, .hiDreamI1, .hiDreamO1, .zImage,
       .ernieImage, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .qwenImage, .qwenImage2_1, .wan22_5b,
-      .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .cosmos2_5_2b,
+      .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .minimaxH3Image, .cosmos2_5_2b,
       .cosmos2_5_2_9b, .seedvr2_3b, .seedvr2_7b,
       .ideogram4,
       .krea2:
@@ -3505,7 +3534,8 @@ public struct ModelZoo: DownloadZoo {
       .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .zImage,
       .ernieImage,
       .flux2, .flux2_9b,
-      .flux2_4b, .flux3_5b, .mossImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .seedvr2_3b,
+      .flux2_4b, .flux3_5b, .mossImage, .minimaxH3Image, .cosmos2_5_2b, .cosmos2_5_2_9b,
+      .seedvr2_3b,
       .seedvr2_7b, .ideogram4, .krea2:
       return 30
     }
@@ -3530,7 +3560,7 @@ public struct ModelZoo: DownloadZoo {
       case .v1, .v2, .kandinsky21, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC,
         .wurstchenStageB, .sd3, .pixart, .auraflow, .sd3Large, .wan21_1_3b, .wan21_14b, .qwenImage,
         .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b,
-        .mossImage,
+        .mossImage, .minimaxH3Image,
         .cosmos2_5_2b, .cosmos2_5_2_9b,
         .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .hiDreamO1, .ideogram4, .krea2,
         .longcatVideoAvatar1_5:
@@ -3650,7 +3680,7 @@ public struct ModelZoo: DownloadZoo {
         return fileSize < 9 * 1_024 * 1_024 * 1_024
       case .krea2:
         return fileSize < 9 * 1_024 * 1_024 * 1_024
-      case .minimaxH3:
+      case .minimaxH3, .minimaxH3Image:
         return fileSize < 28 * 1_024 * 1_024 * 1_024
       }
     }
@@ -3736,7 +3766,7 @@ public struct ModelZoo: DownloadZoo {
         return fileSize < 18 * 1_024 * 1_024 * 1_024
       case .krea2:
         return fileSize < 13 * 1_024 * 1_024 * 1_024
-      case .minimaxH3:
+      case .minimaxH3, .minimaxH3Image:
         return fileSize < 36 * 1_024 * 1_024 * 1_024
       }
     }
@@ -3884,7 +3914,8 @@ extension ModelZoo {
       .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .cosmos2_5_2b,
       .cosmos2_5_2_9b,
       .ltx2, .ltx2_3,
-      .seedvr2_3b, .seedvr2_7b, .hiDreamO1, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3:
+      .seedvr2_3b, .seedvr2_7b, .hiDreamO1, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3,
+      .minimaxH3Image:
       return false
     case .sd3, .sd3Large, .sdxlBase, .sdxlRefiner, .v1, .v2, .flux1, .hunyuanVideo, .hiDreamI1,
       .ssd1b, .kandinsky21, .wurstchenStageB, .wurstchenStageC:

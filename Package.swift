@@ -17,11 +17,11 @@ let package = Package(
   ],
   dependencies: [
     .package(
-      url: "https://github.com/liuliu/ccv.git", revision: "710baf94e5a9cb289bd992bc428b994433bb4ce3"
+      url: "https://github.com/liuliu/ccv.git", revision: "aac7a6710ed43d40146cd32b7dd33c826216037c"
     ),
     .package(
       url: "https://github.com/liuliu/s4nnc.git",
-      revision: "25e473a212d673ffebe0382da46d38927862eccb"),
+      revision: "3541acf0f70c39b15cd8194117e107fa5e1655b2"),
     .package(
       url: "https://github.com/liuliu/dflat.git",
       revision: "73925e51e4f44add842177a229f9990cb13711ff"),
@@ -554,6 +554,7 @@ let package = Package(
         "Tokenizer",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
         .product(name: "PNG", package: "swift-png"),
+        .product(name: "ccv", package: "ccv"),
       ],
       path: "Apps/DrawThingsCLI",
       exclude: ["Executable", "IOSSystem", "Tests"],
