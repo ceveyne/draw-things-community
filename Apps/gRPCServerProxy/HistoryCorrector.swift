@@ -228,6 +228,14 @@ enum HistoryCorrector {
     if let seconds = generationSeconds {
       result[slot("generation_time")] = .scalar(seconds.bitPattern, 8)
     }
+    if let seconds = generationSeconds, case .bytes(let data)? = result[slot("profile_data")],
+      var profile = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    {
+      profile["duration"] = seconds
+      if let fixed = try? JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]) {
+        result[slot("profile_data")] = .bytes(fixed)
+      }
+    }
     return result
   }
 

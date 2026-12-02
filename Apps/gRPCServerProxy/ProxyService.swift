@@ -1923,10 +1923,30 @@ extension ProxyService {
       receiptSent = respondWith(subject: subject, context: context)
       monitorLog("MONITOR \(number): receipt of \(group.code) \(receiptSent ? "sent" : "could not be made")")
     }
-    if let fixer = historyFixer, let project = project, !fixerItems.isEmpty || receiptSent {
+    var statusSent = false
+    if pickupOnly, Self.isStatusQuery(request.prompt) {
+      if delivered.contains(where: { $0.job.producesVideo }) {
+        monitorLog("MONITOR \(number): a video was delivered: no status image, the app would bake it into the clip as a frame")
+      } else {
+        var subject = querySubject(request, entry: nil)
+        subject.project = project
+        subject.observe = false
+        var seen = Set<UUID>()
+        subject.delivered = delivered.map { $0.job.group }.filter { seen.insert($0.id).inserted }
+        subject.backdrop = Self.lastDeliveredImage(delivered.flatMap { $0.responses })
+        if case .status(let target)? = Self.command(in: request.prompt),
+          let group = lock.withLockCompat({ groups }).first(where: { $0.code.lowercased() == target })
+        {
+          subject.detail = group
+        }
+        statusSent = respondWith(subject: subject, context: context)
+        monitorLog("MONITOR \(number): status image \(statusSent ? "sent" : "could not be made")")
+      }
+    }
+    if let fixer = historyFixer, let project = project, !fixerItems.isEmpty || receiptSent || statusSent {
       let groupID = newGroup?.id
       fixer.expect(
-        items: fixerItems, project: project, sentAt: sentAt, closing: receiptSent ? 1 : 0,
+        items: fixerItems, project: project, sentAt: sentAt, closing: receiptSent || statusSent ? 1 : 0,
         onClosing: receiptSent
           ? { [weak self] node, table in
             guard let self = self, let id = groupID else { return }

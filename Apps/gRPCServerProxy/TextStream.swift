@@ -93,6 +93,84 @@ enum TextStream {
       return current
     }
     guard let best = fitting.max(by: { ($0.lineage, $0.edits) < ($1.lineage, $1.edits) }) else { return nil }
+    // A copy of the newest lineage holds the same text; the older lineage is the one the app reloads reliably.
+    if let newest = states(in: database).map({ $0.lineage }).max(), best.lineage == newest,
+      let older = fitting.filter({ $0.lineage < newest && $0.edits == best.edits }).max(by: { $0.lineage < $1.lineage })
+    {
+      return (older.lineage, older.edits)
+    }
     return (best.lineage, best.edits)
+  }
+
+  // The app's TextHistoryManager.seek only reloads its text history when the requested lineage is older than the newest
+  // one (or the edit is outside the loaded segment). A node on the newest lineage therefore shows the text of whatever
+  // sibling lineage is loaded when a sibling has the same edit count with a different text. Copying the newest lineage
+  // to a new one makes the pointer's lineage an older one, which is always reloaded. The app reads this on its next start.
+  static func separate(
+    pointer: (lineage: Int64, edits: Int64), in database: OpaquePointer
+  ) -> Int64? {
+    let all = states(in: database)
+    guard let newest = all.map({ $0.lineage }).max(), pointer.lineage == newest,
+      let target = all.first(where: { $0.lineage == newest && $0.edits == pointer.edits })
+    else { return nil }
+    guard
+      all.contains(where: {
+        $0.lineage != newest && $0.edits == pointer.edits && ($0.positive != target.positive || $0.negative != target.negative)
+      })
+    else { return nil }
+
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(database, "SELECT __pk1, p FROM texthistorynode WHERE __pk0 = ?1", -1, &statement, nil) == SQLITE_OK
+    else { return nil }
+    sqlite3_bind_int64(statement, 1, newest)
+    var rows = [(logicalTime: Int64, blob: [UInt8])]()
+    while sqlite3_step(statement) == SQLITE_ROW {
+      let length = Int(sqlite3_column_bytes(statement, 1))
+      guard length > 8, let raw = sqlite3_column_blob(statement, 1) else { continue }
+      rows.append(
+        (sqlite3_column_int64(statement, 0), [UInt8](UnsafeBufferPointer(start: raw.assumingMemoryBound(to: UInt8.self), count: length))))
+    }
+    sqlite3_finalize(statement)
+    guard !rows.isEmpty else { return nil }
+
+    let copy = newest + 1
+    var patched = [(logicalTime: Int64, blob: [UInt8])]()
+    for row in rows {
+      let reader = Reader(bytes: row.blob)
+      guard let position = reader.slot(reader.u32(0), 0), position + 8 <= row.blob.count else { return nil }
+      var blob = row.blob
+      var value = UInt64(bitPattern: copy)
+      for index in 0..<8 {
+        blob[position + index] = UInt8(truncatingIfNeeded: value)
+        value >>= 8
+      }
+      patched.append((row.logicalTime, blob))
+    }
+
+    guard sqlite3_exec(database, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return nil }
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    for row in patched {
+      var insert: OpaquePointer?
+      guard
+        sqlite3_prepare_v2(database, "INSERT INTO texthistorynode (__pk0, __pk1, p) VALUES (?1, ?2, ?3)", -1, &insert, nil) == SQLITE_OK
+      else {
+        sqlite3_exec(database, "ROLLBACK", nil, nil, nil)
+        return nil
+      }
+      sqlite3_bind_int64(insert, 1, copy)
+      sqlite3_bind_int64(insert, 2, row.logicalTime)
+      row.blob.withUnsafeBytes { _ = sqlite3_bind_blob(insert, 3, $0.baseAddress, Int32(row.blob.count), transient) }
+      let done = sqlite3_step(insert) == SQLITE_DONE
+      sqlite3_finalize(insert)
+      guard done else {
+        sqlite3_exec(database, "ROLLBACK", nil, nil, nil)
+        return nil
+      }
+    }
+    guard sqlite3_exec(database, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+      sqlite3_exec(database, "ROLLBACK", nil, nil, nil)
+      return nil
+    }
+    return copy
   }
 }

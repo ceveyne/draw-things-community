@@ -9,6 +9,16 @@ Notable changes to this project will be documented in this file.
 
 ---
 
+## [0.1.4] - 2026-12-02
+
+### Fixed
+
+- **Sync History, Issue Receipt off:** `status` shows a status image again instead of an empty reply.
+- **Sync History:** corrected images carry the real generation time.
+- **Sync History:** the newest images no longer show the prompt of an older sibling lineage. Takes effect after an app restart.
+
+---
+
 ## [0.1.3] - 2026-11-20
 
 ### Added

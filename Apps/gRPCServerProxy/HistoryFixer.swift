@@ -172,6 +172,9 @@ final class HistoryFixer {
         }
         let pointer = TextStream.pointer(
           in: database, prompt: request.prompt, negativePrompt: request.negativePrompt, current: current)
+        if let pointer = pointer, let copy = TextStream.separate(pointer: pointer, in: database) {
+          note("HISTORY prompt lineage \(pointer.lineage) of \(project) copied to lineage \(copy): the app only reloads the text of an older lineage, so the nodes keep their prompt after the next app start")
+        }
         if pointer == nil {
           warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name): the prompt of the request is not in the prompt stream of \(project), the prompt of the node stays")
         }
