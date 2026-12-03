@@ -94,7 +94,8 @@ struct FlatTable {
         logicalTime: table.int64(slotLogicalTime) ?? 0, wallClockMicros: wall,
         seed: table.uint32(slotSeed) ?? 0, steps: table.uint32(slotSteps) ?? 0,
         model: table.string(slotModel) ?? "", startWidth: table.uint16(slotStartWidth) ?? 0,
-        startHeight: table.uint16(slotStartHeight) ?? 0, batchSize: table.uint32(slotBatchSize) ?? 1,
+        startHeight: table.uint16(slotStartHeight) ?? 0,
+        batchSize: table.uint32(slotBatchSize) ?? 1,
         previewId: table.int64(slotPreviewId) ?? 0)
     }
     return attempt(0) ?? attempt(4)
@@ -138,7 +139,6 @@ final class ProjectLocator {
   struct Assignment {
     var project: String
     var quality: Quality
-
     var receipt: NodeRef? = nil
   }
 
@@ -152,6 +152,7 @@ final class ProjectLocator {
     var seeds: Set<UInt32>
     var model: String
     var steps: Int
+    var newestMatchWins = false
   }
 
   let directory: String
@@ -195,7 +196,9 @@ final class ProjectLocator {
   private func set(_ assignment: Assignment, for group: UUID) {
     lock.lock()
 
-    if let current = assignments[group], current.quality == .confirmed, assignment.quality == .guessed {
+    if let current = assignments[group], current.quality == .confirmed,
+      assignment.quality == .guessed
+    {
       lock.unlock()
       return
     }
@@ -230,7 +233,8 @@ final class ProjectLocator {
     } catch {
       if !warnedUnreadable {
         warnedUnreadable = true
-        logger.warning("The projects directory cannot be read, so no project can be assigned: \(error)")
+        logger.warning(
+          "The projects directory cannot be read, so no project can be assigned: \(error)")
       }
       return []
     }
@@ -257,13 +261,16 @@ final class ProjectLocator {
   }
 
   private func findDrawThings() -> pid_t? {
-    if drawThingsPID > 0, let path = Self.processPath(drawThingsPID), path.contains("/Draw Things.app/") {
+    if drawThingsPID > 0, let path = Self.processPath(drawThingsPID),
+      path.contains("/Draw Things.app/")
+    {
       return drawThingsPID
     }
     let size = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
     guard size > 0 else { return nil }
     var pids = [pid_t](repeating: 0, count: Int(size) / MemoryLayout<pid_t>.size + 64)
-    let written = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    let written = proc_listpids(
+      UInt32(PROC_ALL_PIDS), 0, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
     for pid in pids.prefix(Int(max(written, 0)) / MemoryLayout<pid_t>.size) where pid > 0 {
       if let path = Self.processPath(pid), path.contains("/Draw Things.app/") {
         drawThingsPID = pid
@@ -277,7 +284,8 @@ final class ProjectLocator {
     guard let pid = findDrawThings() else { return nil }
     let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
     guard size > 0 else { return nil }
-    var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.size)
+    var fds = [proc_fdinfo](
+      repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.size)
     let got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, size)
     guard got > 0 else { return nil }
     let root = (directory as NSString).standardizingPath
@@ -286,12 +294,15 @@ final class ProjectLocator {
     where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
       var info = vnode_fdinfowithpath()
       let n = proc_pidfdinfo(
-        pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, Int32(MemoryLayout<vnode_fdinfowithpath>.size))
+        pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info,
+        Int32(MemoryLayout<vnode_fdinfowithpath>.size))
       guard n > 0 else { continue }
       let file = withUnsafePointer(to: &info.pvip.vip_path) {
         $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
       }
-      guard file.hasSuffix(".sqlite3"), (file as NSString).deletingLastPathComponent == root else { continue }
+      guard file.hasSuffix(".sqlite3"), (file as NSString).deletingLastPathComponent == root else {
+        continue
+      }
       let name = (file as NSString).lastPathComponent
       if !names.contains(name) { names.append(name) }
     }
@@ -302,7 +313,8 @@ final class ProjectLocator {
     guard let pid = findDrawThings() else { return nil }
     let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
     guard size > 0 else { return nil }
-    var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.size)
+    var fds = [proc_fdinfo](
+      repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.size)
     let got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, size)
     guard got > 0 else { return nil }
     let root = (directory as NSString).standardizingPath
@@ -311,7 +323,8 @@ final class ProjectLocator {
     where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
       var info = vnode_fdinfowithpath()
       let n = proc_pidfdinfo(
-        pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, Int32(MemoryLayout<vnode_fdinfowithpath>.size))
+        pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info,
+        Int32(MemoryLayout<vnode_fdinfowithpath>.size))
       guard n > 0 else { continue }
       let file = withUnsafePointer(to: &info.pvip.vip_path) {
         $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
@@ -347,8 +360,9 @@ final class ProjectLocator {
 
   private func makeCopy(of candidate: Candidate) -> (directory: String, database: String)? {
     let base = NSTemporaryDirectory() + "dt-project-\(UUID().uuidString)"
-    do { try FileManager.default.createDirectory(atPath: base, withIntermediateDirectories: true) }
-    catch { return nil }
+    do {
+      try FileManager.default.createDirectory(atPath: base, withIntermediateDirectories: true)
+    } catch { return nil }
     let database = base + "/project.sqlite3"
     func clone(_ from: String, _ to: String) -> Bool {
       if clonefile(from, to, 0) == 0 { return true }
@@ -386,7 +400,8 @@ final class ProjectLocator {
       let rowid = sqlite3_column_int64(statement, 0)
       guard let pointer = sqlite3_column_blob(statement, 1) else { continue }
       let count = Int(sqlite3_column_bytes(statement, 1))
-      let blob = Array(UnsafeBufferPointer(start: pointer.assumingMemoryBound(to: UInt8.self), count: count))
+      let blob = Array(
+        UnsafeBufferPointer(start: pointer.assumingMemoryBound(to: UInt8.self), count: count))
       if let node = FlatTable.decode(rowid: rowid, blob: blob) { nodes.append(node) }
     }
     return nodes
@@ -422,7 +437,12 @@ final class ProjectLocator {
       let match = nodes.filter {
         abs($0.wallClock.timeIntervalSince(probe.sentAt)) <= 6 && probe.seeds.contains($0.seed)
           && Int($0.steps) == probe.steps && $0.model == probe.model
-      }.min { abs($0.wallClock.timeIntervalSince(probe.sentAt)) < abs($1.wallClock.timeIntervalSince(probe.sentAt)) }
+      }.min {
+        probe.newestMatchWins
+          ? $0.rowid > $1.rowid
+          : abs($0.wallClock.timeIntervalSince(probe.sentAt))
+            < abs($1.wallClock.timeIntervalSince(probe.sentAt))
+      }
       if let match = match {
         return (
           Assignment(
@@ -433,7 +453,10 @@ final class ProjectLocator {
       }
     }
     if let best = best {
-      return (best, "guessed: \(best.project) (\(openName == nil ? "no project known to be open" : "open in Draw Things"), \(recent.count) candidate(s), no matching node yet)")
+      return (
+        best,
+        "guessed: \(best.project) (\(openName == nil ? "no project known to be open" : "open in Draw Things"), \(recent.count) candidate(s), no matching node yet)"
+      )
     }
     return (nil, "unknown: no project was written to since the answer")
   }

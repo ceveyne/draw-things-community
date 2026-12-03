@@ -93,7 +93,7 @@ enum TextStream {
       return current
     }
     guard let best = fitting.max(by: { ($0.lineage, $0.edits) < ($1.lineage, $1.edits) }) else { return nil }
-    // A copy of the newest lineage holds the same text; the older lineage is the one the app reloads reliably.
+
     if let newest = states(in: database).map({ $0.lineage }).max(), best.lineage == newest,
       let older = fitting.filter({ $0.lineage < newest && $0.edits == best.edits }).max(by: { $0.lineage < $1.lineage })
     {
@@ -102,10 +102,6 @@ enum TextStream {
     return (best.lineage, best.edits)
   }
 
-  // The app's TextHistoryManager.seek only reloads its text history when the requested lineage is older than the newest
-  // one (or the edit is outside the loaded segment). A node on the newest lineage therefore shows the text of whatever
-  // sibling lineage is loaded when a sibling has the same edit count with a different text. Copying the newest lineage
-  // to a new one makes the pointer's lineage an older one, which is always reloaded. The app reads this on its next start.
   static func separate(
     pointer: (lineage: Int64, edits: Int64), in database: OpaquePointer
   ) -> Int64? {

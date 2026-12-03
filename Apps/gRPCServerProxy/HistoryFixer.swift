@@ -14,6 +14,8 @@ final class HistoryFixer {
     let receiptProject: String?
 
     var request: RequestData? = nil
+
+    var fingerprints: [Data]? = nil
   }
 
   struct RequestData {
@@ -139,10 +141,12 @@ final class HistoryFixer {
     var position = 0
     for item in items {
       var seed = item.seed
-      for _ in 0..<item.images {
+      for imageIndex in 0..<item.images {
         let node = burst[position]
         position += 1
-        fix(node: node.row, table: node.table, item: item, seed: seed, project: project, in: database)
+        fix(
+          node: node.row, table: node.table, item: item, imageIndex: imageIndex, seed: seed, project: project,
+          path: path, in: database)
         seed = Self.nextSeed(after: seed)
       }
     }
@@ -157,12 +161,41 @@ final class HistoryFixer {
     return x
   }
 
-  private func fix(node row: HistoryCorrector.Row, table: NodeTable, item: Item, seed: UInt32, project: String, in database: OpaquePointer) {
+  private func fix(
+    node row: HistoryCorrector.Row, table: NodeTable, item: Item, imageIndex: Int, seed: UInt32, project: String, path: String,
+    in database: OpaquePointer
+  ) {
     let name = "\(item.code) run \(item.runIndex)"
+    if let fingerprints = item.fingerprints {
+      guard imageIndex < fingerprints.count,
+        HistoryVerifier.node(
+          lineage: row.lineage, logicalTime: row.logicalTime, holds: fingerprints[imageIndex], in: database, path: path)
+      else {
+        warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name) left as it is: it does not hold the delivered picture \(imageIndex + 1)")
+        return
+      }
+    }
     var origin = ""
     let receipt: NodeTable
     do {
-      if let request = item.request {
+
+      var template: NodeTable? = nil
+      if item.request == nil || item.receipt != nil {
+        if let reference = item.receipt, item.receiptProject == project,
+          let receiptBlob = HistoryCorrector.blob(in: database, lineage: reference.lineage, logicalTime: reference.logicalTime)
+        {
+          template = try HistoryCorrector.decode(receiptBlob)
+          origin = "the receipt \(reference.lineage)/\(reference.logicalTime)"
+        } else if item.request == nil {
+          if let reference = item.receipt, item.receiptProject == project {
+            warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name) left as it is: the receipt \(reference.lineage)/\(reference.logicalTime) is gone")
+          } else {
+            warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name) left as it is: its receipt is not known in \(project)")
+          }
+          return
+        }
+      }
+      if let request = item.request, template == nil {
         let configuration = try HistoryCorrector.decodeConfiguration(request.configuration)
         let slotLineage = HistoryCorrector.slot("text_lineage")
         let slotEdits = HistoryCorrector.slot("text_edits")
@@ -178,23 +211,13 @@ final class HistoryFixer {
         if pointer == nil {
           warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name): the prompt of the request is not in the prompt stream of \(project), the prompt of the node stays")
         }
-        receipt = HistoryCorrector.synthetic(
+        template = HistoryCorrector.synthetic(
           delivered: table, configuration: configuration, prompt: request.prompt,
           negativePrompt: request.negativePrompt, pointer: pointer)
         origin = "its request (prompt stream point \(pointer.map { "\($0.lineage)/\($0.edits)" } ?? "unchanged"))"
-      } else {
-        guard let reference = item.receipt, item.receiptProject == project else {
-          warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name) left as it is: its receipt is not known in \(project)")
-          return
-        }
-        guard let receiptBlob = HistoryCorrector.blob(in: database, lineage: reference.lineage, logicalTime: reference.logicalTime)
-        else {
-          warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name) left as it is: the receipt \(reference.lineage)/\(reference.logicalTime) is gone")
-          return
-        }
-        receipt = try HistoryCorrector.decode(receiptBlob)
-        origin = "the receipt \(reference.lineage)/\(reference.logicalTime)"
       }
+      guard let template = template else { return }
+      receipt = template
       let fixed = HistoryCorrector.corrected(
         delivered: table, receipt: receipt, seed: seed, generationSeconds: item.seconds)
       if let problem = HistoryCorrector.verify(fixed) {

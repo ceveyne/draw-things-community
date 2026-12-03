@@ -587,13 +587,15 @@ final class QueueMonitor: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
             viewerImage = view
             viewer = window
         }
+
+        let resized = viewerImage?.image.map { $0.size != image.size } ?? false
         viewerImage?.image = image
         viewer?.title = title
         guard let window = viewer else { return }
         let raise = raiseViewer
         raiseViewer = false
-        guard fresh || raise else { return }
-        if !fresh {
+        guard fresh || raise || resized else { return }
+        if !fresh && !resized {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
@@ -604,7 +606,8 @@ final class QueueMonitor: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
         let scale = min(area.width * 0.8 / max(size.width, 1), (area.height * 0.8 - 28) / max(size.height, 1), 1)
         let fitted = NSSize(width: max(size.width * scale, 256), height: max(size.height * scale, 256))
         window.setContentSize(fitted)
-        window.center()
+        if fresh { window.center() }
+        guard fresh || raise else { return }
 
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -615,7 +618,7 @@ final class QueueMonitor: NSObject, NSWindowDelegate, NSTableViewDataSource, NST
             let row = row(code: current.code, run: current.run), row.thumb != nil
         else { return }
         let changed = row.state != current.state
-        if changed || (row.state == "running" && Date().timeIntervalSince(current.asked) >= 1) {
+        if changed || (row.state == "running" && Date().timeIntervalSince(current.asked) >= 0.5) {
             viewing = (current.code, current.run, row.state, Date())
             askForPicture(code: current.code, run: current.run)
         }

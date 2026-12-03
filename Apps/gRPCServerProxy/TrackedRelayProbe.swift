@@ -733,10 +733,10 @@ extension ProxyCommand {
 
     @discardableResult
     func send(_ prompt: String, user: String, batchCount: UInt32, seed: UInt32) -> [Data] {
-      var jamRequest = request(prompt, device: .laptop, user: user)
+      var jamRequest = request(prompt, device: .tablet, user: user)
       jamRequest.configuration = configuration(seed: seed, batchCount: batchCount)
       jamRequest.image = Data(SHA256.hash(data: Data([UInt8(truncatingIfNeeded: seed)])))
-      return run(proxied, prompt, device: .laptop, user: user, base: jamRequest).frames
+      return run(proxied, prompt, device: .tablet, user: user, base: jamRequest).frames
     }
     send("witch", user: "guest", batchCount: 2, seed: 101)
     send("witch", user: "guest", batchCount: 2, seed: 102)

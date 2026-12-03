@@ -127,6 +127,18 @@ struct ProxyCommand: ParsableCommand {
 
   @Option(
     help:
+      "Checks, read only, that the delivered images kept in the state directory sit in the given project (a copy, or the project itself) under nodes that describe their jobs: the image is found by its pixels, then the node is compared with the request of the job (configuration, seed, prompt, stream point). Needs --state-directory. --verify-job narrows it to one job code, --verify-newest sets how many of the newest nodes are read. Exits with 1 when something is wrong, without starting the proxy."
+  )
+  var verifyHistory: String?
+
+  @Option(help: "With --verify-history: only the job with this code.")
+  var verifyJob: String?
+
+  @Option(help: "With --verify-history: how many of the newest nodes are read.")
+  var verifyNewest: Int = 300
+
+  @Option(
+    help:
       "Builds the history node of a made-up request in the given project copy (monitor mode: no receipt) and checks the node. Writes nothing. Exits without starting the proxy."
   )
   var probeMonitorHistory: String?
@@ -323,6 +335,12 @@ struct ProxyCommand: ParsableCommand {
     }
     if let database = probeMonitorHistory {
       runMonitorHistoryProbe(database)
+      return
+    }
+    if let database = verifyHistory {
+      let outcome = HistoryVerifier.run(
+        projectPath: database, stateDirectory: stateDirectory, code: verifyJob, newest: verifyNewest)
+      if outcome.failures > 0 { Foundation.exit(1) }
       return
     }
     if probeResults {
@@ -1391,6 +1409,23 @@ struct ProxyCommand: ParsableCommand {
 }
 
 extension ProxyCommand {
+
+  private func videoCodec(of url: URL) -> FourCharCode? {
+    final class Box: @unchecked Sendable { var codec: FourCharCode? }
+    let box = Box()
+    let semaphore = DispatchSemaphore(value: 0)
+    Task {
+      defer { semaphore.signal() }
+      let asset = AVURLAsset(url: url)
+      guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+        let descriptions = try? await track.load(.formatDescriptions), let description = descriptions.first
+      else { return }
+      box.codec = CMFormatDescriptionGetMediaSubType(description)
+    }
+    semaphore.wait()
+    return box.codec
+  }
+
   func runSaveProbe() {
     let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("save-probe-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -1482,9 +1517,7 @@ extension ProxyCommand {
         let made = try MediaSaver.save(responses: clip, model: "ltx_2.3_22b_distilled_q6p.ckpt", video: true, name: "clip.\(ext)", directory: directory)
         let size = (try? FileManager.default.attributesOfItem(atPath: made[0].path)[.size] as? Int) ?? 0
         check("clip .\(ext)", size > 1000, "\(size) bytes")
-        let codec = AVURLAsset(url: made[0]).tracks(withMediaType: .video).first
-          .flatMap { $0.formatDescriptions.first }
-          .map { CMFormatDescriptionGetMediaSubType($0 as! CMFormatDescription) }
+        let codec = videoCodec(of: made[0])
         let expected = ext == "mov" ? kCMVideoCodecType_AppleProRes4444 : kCMVideoCodecType_H264
         check("clip .\(ext) is \(ext == "mov" ? "ProRes 4444" : "H.264")", codec == expected, "\(codec.map { String($0, radix: 16) } ?? "none")")
       }

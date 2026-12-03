@@ -103,9 +103,19 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo -e "${YELLOW}Building release (slim resources)…${NC}"
     # The compilers put the path of every source file into the binary (assertion messages, C++ checks);
     # the paths are rewritten so that the build folder of the user does not end up in a published binary.
-    REMAP=(-Xswiftc -file-prefix-map -Xswiftc "$REPO_ROOT=/draw-things-community"
-        -Xcc "-ffile-prefix-map=$REPO_ROOT=/draw-things-community"
-        -Xcxx "-ffile-prefix-map=$REPO_ROOT=/draw-things-community")
+    # Only the source folders are mapped, not the whole repository: the module cache lives in $SCRATCH, and a
+    # prefix map over it makes the compiler look for the precompiled modules in the mapped path (hundreds of
+    # "SDKExplicitPrecompiledModules/....pcm: No such file or directory" warnings).
+    REMAP=()
+    MAPPED=("$SCRATCH/checkouts=/draw-things-community/checkouts")
+    for entry in "$REPO_ROOT"/*; do
+        MAPPED+=("$entry=/draw-things-community/$(basename "$entry")")
+    done
+    for map in "${MAPPED[@]}"; do
+        REMAP+=(-Xswiftc -file-prefix-map -Xswiftc "$map"
+            -Xcc "-ffile-prefix-map=$map"
+            -Xcxx "-ffile-prefix-map=$map")
+    done
     DRAWTHINGS_SLIM_RESOURCES=1 swift build -c release --product "$PRODUCT" --scratch-path "$SCRATCH" "${REMAP[@]}"
 fi
 

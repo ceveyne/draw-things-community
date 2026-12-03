@@ -59,6 +59,11 @@ enum MediaSaver {
       && GenerationConfiguration.from(data: configuration).numFrames > 1
   }
 
+  static func requestsVideo(_ request: ImageGenerationRequest) -> Bool {
+    let configuration = GenerationConfiguration.from(data: request.configuration)
+    return videoVersions.contains(ModelZoo.versionForModel(configuration.model ?? "")) && configuration.numFrames > 1
+  }
+
   static func isVideo(responses: [ImageGenerationResponse], configuration: Data?, model: String) -> Bool {
     isVideo(
       completeImages: imageCount(of: responses), hasAudio: responses.contains { !$0.generatedAudio.isEmpty },

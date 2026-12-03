@@ -198,6 +198,14 @@ Generating traditionally ensures automatically that the results are stored with 
   
 > ⚠️ Please be aware that enabling this is risky since it requires write access to your projects. We strongly recommend using only dedicated, newly created projects with that option. This experimental feature is for evaluation purposes only – it is not released for production.
   
+## Known Issues  
+  
+**Deliveries are pulled, never pushed.** The gRPC protocol lets a server answer only a request the client has made. The proxy cannot send finished results on its own; they leave only as the answer to a later request. Until the client asks, finished results wait in the proxy.
+  
+**Only one video per delivery.** The app builds one clip from a stream of images, so a video always goes out alone, and nothing is appended after it (no receipt, no status image). Finished results are picked up oldest first (by start of the run). Images that are older than the video go first; the video then waits for the next request. A video is never delivered with the answer to a new job (its receipt would end up in the clip), but with the next pickup. The pickup must be a **video request** (a video model selected in the app): the app files a delivery as a clip only then, and as single images for any other request, for example with an image model selected. The same holds the other way round: everything that answers a video request becomes a clip, so finished images wait while a video model is selected and are delivered with the next image request. With `Issue Receipt` off, a `status` prompt that delivers a video is answered without a status image.
+  
+**Sync History: the correction may show only after the project is read again.** Even when the correction succeeded (see the log), Draw Things may keep showing the old data. To check it, switch to another project and back.
+  
 ## Conclusions  
   
 **gRPC Manager, Queue Monitor, and Proxy** can be useful, and it does not touch your Draw Things projects when used with our [plugins & MCP servers](https://lmstudio.ai/ceveyne), draw-things-community’s [draw-things-cli](https://github.com/drawthingsai/draw-things-community/releases), and probably even all kinds of third-party gRPC clients. In these use cases, the writing operation is only for saving generated images or videos. This is operated independently from the client’s activities.

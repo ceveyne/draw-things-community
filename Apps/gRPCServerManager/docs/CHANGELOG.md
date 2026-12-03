@@ -9,6 +9,25 @@ Notable changes to this project will be documented in this file.
 
 ---
 
+## [0.1.5] - 2026-12-03
+
+### Changed
+
+- **Status image:** when a finished video waits, the footer says how to get it ("Video np is ready for delivery: click 'Generate' to receive it.") instead of the generic hint about switching projects.
+- **Finished images are delivered with the answer to a new job** (`Issue Receipt` on), in front of its receipt, which lists them as Delivered. Videos still wait for a pickup.
+
+### Fixed
+
+- **Images turned into a video:** the answer to a video request becomes a clip in the app, whatever it contains. Finished images are now held back for a video request (no longer delivered in front of the receipt of a new video job) and delivered to the next image request; the status image says so ("select an image model, then click 'Generate'").
+- **Video delivered as single images:** the app files a delivery as a clip only when the request that fetches it is a video request. A video is now held back for any other request (for example the receipt of an image job on the canvas, with an image model selected) and delivered to the next video request; the status image says so ("select a video model, then click 'Generate'").
+- **Queue Monitor preview window:** the preview of a running job is enlarged to the size of the result (it was only latent-sized), refreshes twice a second, and the window follows when the picture gets bigger, so the finished image no longer stays tiny.
+- **Removed jobs:** a job that is cancelled and removed in the Queue Monitor no longer shows in the status overview (a cancelled job that is not removed still does).
+- **Receipt:** shows the canvas of its own order, not that of an older order that is still running.
+- **Sync History:** when the receipt of a job is gone before its pickup, the nodes are rebuilt from the job's request instead of being left as the app made them.
+- **Sync History:** a node is rewritten only when it holds the exact picture that was just delivered (compared by pixels), so receipts and older media are never touched.
+
+---
+
 ## [0.1.4] - 2026-12-02
 
 ### Fixed

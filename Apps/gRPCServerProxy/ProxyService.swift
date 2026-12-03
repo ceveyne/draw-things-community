@@ -544,8 +544,19 @@ final class ProxyService: ImageGenerationServiceProvider {
       }
     }
     let group = job.group
-    let subject = jobSubject(group, request: request)
-    return respondWithStatusImage(subject: subject, context: context)
+    var subject = jobSubject(group, request: request)
+    guard let early = deliverFinishedBeforeReceipt(request: request, origin: origin, number: number, context: context) else {
+      return respondWithStatusImage(subject: subject, context: context)
+    }
+    subject.delivered = early.groups
+    subject.newestMatchWins = true
+    let receiptSent = respondWith(subject: subject, context: context)
+    if let fixer = historyFixer, let project = early.project {
+      fixer.expect(items: early.items, project: project, sentAt: early.sentAt, closing: receiptSent ? 1 : 0)
+    }
+    return receiptSent
+      ? context.eventLoop.makeSucceededFuture(.ok)
+      : context.eventLoop.makeFailedFuture(GRPCStatus(code: .internalError, message: "Could not render the status image"))
   }
 
   private func relay(
@@ -620,6 +631,11 @@ final class ProxyService: ImageGenerationServiceProvider {
     var hints: [String]
   }
 
+  static func canvasPixels(of request: ImageGenerationRequest) -> Data? {
+    guard request.hasImage else { return nil }
+    return request.contents.first { Data(SHA256.hash(data: $0)) == request.image }
+  }
+
   static func inputs(of request: ImageGenerationRequest) -> Inputs {
     let hints = request.hints.map { hint -> String in
       let tensors = hint.tensors.map { "\(hex($0.tensor))@\($0.weight)" }.sorted().joined(separator: ",")
@@ -646,11 +662,6 @@ final class ProxyService: ImageGenerationServiceProvider {
   static func canvasInput(of request: ImageGenerationRequest) -> Data? {
     guard request.hasImage, !request.contents.isEmpty else { return nil }
     return request.contents.contains { Data(SHA256.hash(data: $0)) == request.image } ? request.image : nil
-  }
-
-  static func canvasPixels(of request: ImageGenerationRequest) -> Data? {
-    guard request.hasImage else { return nil }
-    return request.contents.first { Data(SHA256.hash(data: $0)) == request.image }
   }
 
   static func inputsChanged(of group: Group, in request: ImageGenerationRequest, byApp: Bool) -> Bool {
@@ -788,11 +799,17 @@ final class ProxyService: ImageGenerationServiceProvider {
 
     var detail: Group? = nil
 
+    var focus: Group? = nil
+
     var compact = false
 
     var observe = true
 
     var partition: Group.Origin? = nil
+
+    var newestMatchWins = false
+
+    var videoRequest = false
   }
 
   private enum Command {
@@ -856,7 +873,8 @@ final class ProxyService: ImageGenerationServiceProvider {
     return StatusSubject(
       key: group.id, seeds: seeds, model: first.model, steps: first.totalSteps, width: size.width,
       height: size.height, project: group.origin == nil ? locator?.assignment(of: group.id)?.project : nil,
-      compact: request.device == .phone, observe: group.origin == nil, partition: group.origin)
+      focus: group, compact: request.device == .phone, observe: group.origin == nil, partition: group.origin,
+      videoRequest: MediaSaver.requestsVideo(request))
   }
 
   private func querySubject(
@@ -868,7 +886,8 @@ final class ProxyService: ImageGenerationServiceProvider {
       key: UUID(), seeds: [configuration.seed], model: configuration.model ?? "",
       steps: Int(configuration.steps), width: size.width, height: size.height,
       project: origin == nil ? entry.flatMap { locator?.assignment(of: $0.key)?.project } : nil,
-      compact: request.device == .phone, observe: origin == nil, partition: origin)
+      compact: request.device == .phone, observe: origin == nil, partition: origin,
+      videoRequest: MediaSaver.requestsVideo(request))
   }
 
   private func answerStatus(
@@ -914,14 +933,23 @@ final class ProxyService: ImageGenerationServiceProvider {
       if maxDeliveryImages > 0, imageCount > 0, imageCount + waiting > maxDeliveryImages {
         break
       }
-      // The app builds ONE clip from a stream, so a video goes out alone, one per query.
+
       let video = candidate.producesVideo
+      if video, !MediaSaver.requestsVideo(request) {
+        logger.info("\(candidate.code) run \(candidate.runIndex) is a video and waits: this request is not a video request, the app would file the frames as single images")
+        continue
+      }
+
+      if !video, MediaSaver.requestsVideo(request) {
+        logger.info("\(candidate.code) run \(candidate.runIndex) holds images and waits: this is a video request, the app would build a clip of them")
+        continue
+      }
       if video, imageCount > 0 {
         logger.info("\(candidate.code) run \(candidate.runIndex) is a video and waits for the next query (a video is delivered alone)")
         break
       }
-
       videoDelivered = videoDelivered || video
+
       let keep = monitor?.isActive == true
       if keep { _ = monitorFinalThumbnail(of: candidate) }
 
@@ -961,18 +989,7 @@ final class ProxyService: ImageGenerationServiceProvider {
       )
       let sentAt = Date()
 
-      let historyItems = delivered.map { entry -> HistoryFixer.Item in
-        let snapshot = entry.job.snapshot()
-        var seconds: Double? = nil
-        if let started = snapshot.startedAt, let finished = snapshot.finishedAt {
-          seconds = finished.timeIntervalSince(started)
-        }
-        let assignment = locator?.assignment(of: entry.job.group.id)
-        return HistoryFixer.Item(
-          code: entry.job.code, runIndex: entry.job.runIndex,
-          images: Self.completeImagePayloads(of: entry.responses).count, seed: entry.job.seed,
-          seconds: seconds, receipt: assignment?.receipt, receiptProject: assignment?.project)
-      }
+      let historyItems = delivered.map { historyItem(for: $0) }
 
       let filedInto = askerOrigin == nil ? (asked?.project ?? locator?.bestGuess()) : nil
       for entry in delivered {
@@ -1015,6 +1032,70 @@ final class ProxyService: ImageGenerationServiceProvider {
     return respondWithStatusImage(subject: subject, context: context)
   }
 
+  private func historyItem(for entry: (job: Job, responses: [ImageGenerationResponse])) -> HistoryFixer.Item {
+    let snapshot = entry.job.snapshot()
+    var seconds: Double? = nil
+    if let started = snapshot.startedAt, let finished = snapshot.finishedAt {
+      seconds = finished.timeIntervalSince(started)
+    }
+    let assignment = locator?.assignment(of: entry.job.group.id)
+    var item = HistoryFixer.Item(
+      code: entry.job.code, runIndex: entry.job.runIndex,
+      images: Self.completeImagePayloads(of: entry.responses).count, seed: entry.job.seed,
+      seconds: seconds, receipt: assignment?.receipt, receiptProject: assignment?.project)
+    item.fingerprints = Self.fingerprints(of: entry.responses)
+    if let configuration = entry.job.requestConfiguration {
+      item.request = HistoryFixer.RequestData(
+        configuration: configuration, prompt: entry.job.prompt, negativePrompt: entry.job.negativePrompt ?? "")
+    }
+    return item
+  }
+
+  private func deliverFinishedBeforeReceipt(
+    request: ImageGenerationRequest, origin: Group.Origin?, number: Int,
+    context: StreamingResponseCallContext<ImageGenerationResponse>
+  ) -> (items: [HistoryFixer.Item], sentAt: Date, project: String?, groups: [Group])? {
+
+    guard !MediaSaver.requestsVideo(request) else { return nil }
+
+    guard origin == nil else { return nil }
+    let project = origin == nil ? locator?.activeProject() : nil
+    func mayDeliver(_ group: Group) -> Bool {
+      if group.shelved { return false }
+      if let origin = origin { return group.origin?.key == origin.key }
+      if group.origin != nil { return false }
+      guard let locator = locator else { return true }
+      guard locator.canRead, let project = project, let theirs = locator.assignment(of: group.id) else { return false }
+      return theirs.quality == .confirmed && theirs.project == project
+    }
+    let candidates = lock.withLockCompat { groups }.filter(mayDeliver).flatMap { $0.jobs }.sorted { $0.createdAt < $1.createdAt }
+    var delivered = [(job: Job, responses: [ImageGenerationResponse])]()
+    var imageCount = 0
+    let keep = monitor?.isActive == true
+    for candidate in candidates {
+      let waiting = candidate.undeliveredImageCount
+      guard waiting > 0, !candidate.producesVideo else { continue }
+      if maxDeliveryImages > 0, imageCount > 0, imageCount + waiting > maxDeliveryImages { break }
+      if keep { _ = monitorFinalThumbnail(of: candidate) }
+      guard let responses = candidate.takeResultsForDelivery(keepFiles: keep) else { continue }
+      if keep { results?.update(candidate) } else { results?.remove(candidate) }
+      delivered.append((candidate, responses))
+      imageCount += waiting
+    }
+    guard !delivered.isEmpty else { return nil }
+    noteResultDelivery(client: origin?.key ?? "local", at: Date())
+    if !keep { cleanDelivered() }
+    logger.info(
+      "DELIVERY \(number): \(imageCount) finished images (\(delivered.map { "\($0.job.code) run \($0.job.runIndex)" }.joined(separator: ", "))) go out in front of the receipt of the new order")
+    let items = delivered.map { historyItem(for: $0) }
+    let sentAt = Date()
+    for entry in delivered {
+      for response in entry.responses { context.sendResponse(response, promise: nil) }
+    }
+    var seen = Set<UUID>()
+    return (items, sentAt, project, delivered.map { $0.job.group }.filter { seen.insert($0.id).inserted })
+  }
+
   static func lastDeliveredImage(_ responses: [ImageGenerationResponse]) -> CGImage? {
     var decoded = [CGImage]()
     for payload in completeImagePayloads(of: responses) {
@@ -1025,6 +1106,12 @@ final class ProxyService: ImageGenerationServiceProvider {
       }
     }
     return decoded.last
+  }
+
+  static func fingerprints(of responses: [ImageGenerationResponse]) -> [Data] {
+    completeImagePayloads(of: responses).map { payload in
+      Tensor<FloatType>(data: payload, using: [.zip, .fpzip]).map { HistoryVerifier.fingerprint(of: $0) } ?? Data()
+    }
   }
 
   static func completeImagePayloads(of responses: [ImageGenerationResponse]) -> [Data] {
@@ -1092,9 +1179,15 @@ final class ProxyService: ImageGenerationServiceProvider {
   private func displayScope(
     askedProject: String?, partition: Group.Origin? = nil, delivered: [Group] = []
   ) -> (shown: [Group], focus: Group?) {
-    let all = lock.withLockCompat { groups }.filter { !$0.shelved }
+
+    let hidden = lock.withLockCompat { monitorHiddenJobs }
 
     let deliveredIDs = Set(delivered.map { $0.id })
+    let all = lock.withLockCompat { groups }.filter {
+      !$0.shelved
+        && (deliveredIDs.contains($0.id) || $0.jobs.isEmpty || !$0.jobs.allSatisfy { hidden.contains($0.id) })
+    }
+
     let listed = all.filter { $0.isListed || deliveredIDs.contains($0.id) }
     let bestGuess = locator?.bestGuess().map { Self.projectLabel($0) }
     let askedName = askedProject.map(Self.projectLabel) ?? bestGuess
@@ -1124,6 +1217,14 @@ final class ProxyService: ImageGenerationServiceProvider {
       ?? listed.first
   }
 
+  private func canvasImage(of group: Group) -> CGImage? {
+    guard let data = group.canvasData,
+      let tensor = Tensor<FloatType>(data: data, using: [.zip, .fpzip]),
+      !StatusImage.hasWatermark(tensor)
+    else { return nil }
+    return StatusImage.cgImage(from: tensor)
+  }
+
   private func previewImage(of group: Group) -> CGImage? {
     guard
       let job = group.jobs.last(where: { $0.snapshot().state.isRunning }),
@@ -1135,15 +1236,6 @@ final class ProxyService: ImageGenerationServiceProvider {
     return images[job.nextStatusRenderIndex() % images.count]
   }
 
-  // The canvas of an image2image or image2video order; a receipt that came back as canvas is never used.
-  private func canvasImage(of group: Group) -> CGImage? {
-    guard let data = group.canvasData,
-      let tensor = Tensor<FloatType>(data: data, using: [.zip, .fpzip]),
-      !StatusImage.hasWatermark(tensor)
-    else { return nil }
-    return StatusImage.cgImage(from: tensor)
-  }
-
   private func statusSize(for width: Int, _ height: Int) -> (width: Int, height: Int) {
     guard statusWidth > 0 else { return (width, height) }
     let fixedHeight = max(Int((Double(statusWidth) * statusAspect / 64).rounded()), 1) * 64
@@ -1153,11 +1245,12 @@ final class ProxyService: ImageGenerationServiceProvider {
   private func makeStatusResponse(subject: StatusSubject) -> ImageGenerationResponse? {
     let all = lock.withLockCompat { groups }
     let scope = displayScope(askedProject: subject.project, partition: subject.partition, delivered: subject.delivered)
-    let focus = subject.detail ?? scope.focus
+    let focus = subject.detail ?? subject.focus ?? scope.focus
     var model = statusModel(
       focus: focus, shown: scope.shown, askedProject: subject.project, partition: subject.partition,
       info: subject.info, detail: subject.detail)
     model.compact = subject.compact
+    model.videoRequest = subject.videoRequest
     guard
       let tensor = StatusImage.render(
         model: model,
@@ -1202,7 +1295,7 @@ final class ProxyService: ImageGenerationServiceProvider {
       locator?.observe(
         ProjectLocator.Probe(
           groupId: subject.key, sentAt: Date(), seeds: subject.seeds, model: subject.model,
-          steps: subject.steps))
+          steps: subject.steps, newestMatchWins: subject.newestMatchWins))
     }
     logger.info(
       "Status image (focus \(focus?.code ?? "none")): \(subject.width)x\(subject.height), \(data.count) bytes, sha256 \(hex(hash))"
@@ -1373,13 +1466,33 @@ final class ProxyService: ImageGenerationServiceProvider {
       StatusModel.Table(project: $0, groups: byProject[$0] ?? [])
     }
 
+    let waitingVideos = (byProject[queryProject] ?? []).compactMap { block -> String? in
+      shown.first { $0.code == block.code }.flatMap { group in
+        group.jobs.contains { job in
+          guard job.producesVideo, case .done = job.snapshot(now: now).state else { return false }
+          return job.undeliveredImageCount > 0
+        } ? block.code : nil
+      }
+    }
+    let waitingImages = (byProject[queryProject] ?? []).compactMap { block -> String? in
+      shown.first { $0.code == block.code }.flatMap { group in
+        group.jobs.contains { job in
+          guard case .done = job.snapshot(now: now).state, job.undeliveredImageCount > 0 else { return false }
+          return !job.producesVideo
+        } ? block.code : nil
+      }
+    }
+
     let accessNote: String? =
       locator.flatMap { $0.canRead ? nil : Loc.t("No access to the Draw Things projects: only the request whose status image was used gets its results.", "Kein Zugriff auf die Draw-Things-Projekte: Um die Ergebnisse zu erhalten, muss das Statusbild der entsprechenden Anfrage verwendet werden.") }
 
     guard let group = focus else {
-      return StatusModel(
+      var model = StatusModel(
         info: info, note: accessNote, tables: tables, progress: 1, barLabel: Loc.t("No running jobs", "Keine laufenden Jobs"),
         barTime: "")
+      model.waitingVideos = waitingVideos
+      model.waitingImages = waitingImages
+      return model
     }
     let summary = summarize(group, now: now)
     let total = summary.total
@@ -1425,9 +1538,12 @@ final class ProxyService: ImageGenerationServiceProvider {
     if summary.failed > 0, !unfinished {
       note = Loc.t("Failed: ", "Fehlgeschlagen: ") + (summary.errorMessage ?? Loc.t("the server could not make the images", "der Server konnte die Bilder nicht erzeugen"))
     }
-    return StatusModel(
+    var model = StatusModel(
       info: info, detail: detail.map { detailModel($0, now: now, etas: etas) }, note: note,
       tables: tables, progress: unfinished ? fraction : 1, barLabel: barLabel, barTime: barTime)
+    model.waitingVideos = waitingVideos
+    model.waitingImages = waitingImages
+    return model
   }
 
   private func detailModel(_ group: Group, now: Date, etas: [UUID: TimeInterval]) -> StatusModel.Detail {
@@ -1740,6 +1856,7 @@ extension ProxyService {
         tracked.removeAll { $0.jobs.allSatisfy { tools.contains($0.id) || monitorHiddenJobs.contains($0.id) } }
       }
       for job in removed {
+        job.markFailureShown()
         monitorThumbs[job.id] = nil
         monitorPreviewSets[job.id] = nil
       }
@@ -1864,11 +1981,19 @@ extension ProxyService {
       let waiting = candidate.undeliveredImageCount
       guard waiting > 0 else { continue }
       if maxDeliveryImages > 0, imageCount > 0, imageCount + waiting > maxDeliveryImages { break }
-      // The app builds ONE clip from a stream, so a video goes out alone, one per query, and without a receipt after it.
+
       let video = candidate.producesVideo
       if video, receiptDue {
         monitorLog("MONITOR \(number): \(candidate.code) run \(candidate.runIndex) is a video and waits: this response carries the receipt of the new order, and the app would bake it into the clip")
         break
+      }
+      if video, !MediaSaver.requestsVideo(request) {
+        monitorLog("MONITOR \(number): \(candidate.code) run \(candidate.runIndex) is a video and waits: this request is not a video request, the app would file the frames as single images")
+        continue
+      }
+      if !video, MediaSaver.requestsVideo(request) {
+        monitorLog("MONITOR \(number): \(candidate.code) run \(candidate.runIndex) holds images and waits: this is a video request, the app would build a clip of them")
+        continue
       }
       if video, imageCount > 0 {
         monitorLog("MONITOR \(number): \(candidate.code) run \(candidate.runIndex) is a video and waits for the next query (a video is delivered alone)")
@@ -1904,6 +2029,7 @@ extension ProxyService {
           code: entry.job.code, runIndex: entry.job.runIndex,
           images: Self.completeImagePayloads(of: entry.responses).count, seed: entry.job.seed,
           seconds: seconds, receipt: nil, receiptProject: nil)
+        item.fingerprints = Self.fingerprints(of: entry.responses)
         if let configuration = entry.job.requestConfiguration {
           item.request = HistoryFixer.RequestData(
             configuration: configuration, prompt: entry.job.prompt, negativePrompt: entry.job.negativePrompt ?? "")
@@ -2146,6 +2272,23 @@ extension ProxyService {
     return png
   }
 
+  static func enlarged(_ image: CGImage, toLongSide target: Int) -> CGImage {
+    let longSide = max(image.width, image.height)
+    guard target > longSide, longSide > 0 else { return image }
+    let scale = Double(target) / Double(longSide)
+    let width = max(Int((Double(image.width) * scale).rounded()), 1)
+    let height = max(Int((Double(image.height) * scale).rounded()), 1)
+    guard
+      let ctx = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return image }
+    ctx.interpolationQuality = .high
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx.makeImage() ?? image
+  }
+
   static func thumbnailPNG(_ image: CGImage, maxSide: Int = 160) -> String? {
     let scale = min(Double(maxSide) / Double(max(image.width, image.height)), 1)
     let width = max(Int(Double(image.width) * scale), 1)
@@ -2216,6 +2359,8 @@ extension ProxyService {
       {
         let images = PreviewDecoder.shown(fromLatent: latent, model: job.model, limit: Self.previewsShown)
         image = images.isEmpty ? nil : images[Self.turn(of: images.count)]
+
+        image = image.flatMap { Self.enlarged($0, toLongSide: max(job.width, job.height)) }
       }
       var ok = false
       if let image = image,

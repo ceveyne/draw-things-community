@@ -91,6 +91,12 @@ struct StatusModel {
   var barTime: String
 
   var compact = false
+
+  var waitingVideos: [String] = []
+
+  var waitingImages: [String] = []
+
+  var videoRequest = false
 }
 
 enum StatusImage {
@@ -395,9 +401,24 @@ enum StatusImage {
       (Loc.t(" to abort or ", " zum Abbrechen oder "), font(10), text), ("status <Request-ID>", font(9, mono: true), text),
       (Loc.t(" for details.", " für Details."), font(10), text),
     ])
-    let projectHint = attributed([
-      (Loc.t("Results arrive in the project of their request. Switch to that project to receive them.", "Ergebnisse kommen im Projekt ihrer jeweiligen Anfrage an. Wechsle in dieses Projekt, um sie zu erhalten."), font(10), text)
-    ])
+    let projectHint: NSAttributedString
+    if model.waitingVideos.isEmpty, model.videoRequest, !model.waitingImages.isEmpty {
+      let codes = model.waitingImages.joined(separator: ", ")
+      projectHint = attributed([
+        (Loc.t("Images \(codes) are ready for delivery: select an image model, then click 'Generate' to receive them.", "Bilder \(codes) sind zur Auslieferung bereit: Wähle ein Bildmodell und klicke auf 'Generate', um sie zu erhalten."), font(10), strong)
+      ])
+    } else if model.waitingVideos.isEmpty {
+      projectHint = attributed([
+        (Loc.t("Results arrive in the project of their request. Switch to that project to receive them.", "Ergebnisse kommen im Projekt ihrer jeweiligen Anfrage an. Wechsle in dieses Projekt, um sie zu erhalten."), font(10), text)
+      ])
+    } else {
+      let codes = model.waitingVideos.joined(separator: ", ")
+      projectHint = attributed([
+        (model.videoRequest
+          ? Loc.t("Video \(codes) is ready for delivery: click 'Generate' to receive it.", "Video \(codes) ist zur Auslieferung bereit: Klicke auf 'Generate', um es zu erhalten.")
+          : Loc.t("Video \(codes) is ready for delivery: select a video model, then click 'Generate' to receive it.", "Video \(codes) ist zur Auslieferung bereit: Wähle ein Videomodell und klicke auf 'Generate', um es zu erhalten."), font(10), strong)
+      ])
+    }
     let showHints = model.tables.contains { !$0.groups.isEmpty }
     let tableLimit = hasPreview ? height * 0.74 : barTop - margin
 
