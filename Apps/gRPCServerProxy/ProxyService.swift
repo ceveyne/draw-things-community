@@ -121,6 +121,7 @@ final class ProxyService: ImageGenerationServiceProvider {
   private let replyModeFile: String
   private let defaultFollowUpMode: FollowUpMode
   private let burstWindow: TimeInterval
+  private var batchWindow: TimeInterval { max(burstWindow, 15) }
   private let maxDeliveryImages: Int
   private let statusWidth: Int
   private let statusAspect: Double
@@ -515,6 +516,8 @@ final class ProxyService: ImageGenerationServiceProvider {
     }
 
     let (job, isNew) = startJob(request, at: received, origin: origin)
+    let runGroup = job.group
+    context.closeFuture.whenComplete { _ in runGroup.touch(at: Date()) }
 
     if isNew, origin == nil, monitor?.isActive == true {
       let batches = Self.monitorGroupKey(of: request).expected
@@ -741,7 +744,7 @@ final class ProxyService: ImageGenerationServiceProvider {
 
     let (key, expected) = Self.monitorGroupKey(of: request)
     let (job, isNew): (Job, Bool) = lock.withLockCompat {
-      let existing = groups.last { $0.canTake(key: key, at: time, window: burstWindow) }
+      let existing = groups.last { $0.canTake(key: key, at: time, window: batchWindow) }
       let group = existing ?? Group(code: makeUniqueCode(), key: key, expected: expected)
       if existing == nil {
         group.origin = origin
@@ -1326,7 +1329,7 @@ final class ProxyService: ImageGenerationServiceProvider {
 
   private func summarize(_ group: Group, now: Date) -> GroupSummary {
     let jobs = group.jobs
-    var summary = GroupSummary(total: max(group.total(now: now, window: burstWindow), jobs.count))
+    var summary = GroupSummary(total: max(group.total(now: now, window: batchWindow), jobs.count))
     for job in jobs {
       let snapshot = job.snapshot(now: now)
       if let started = snapshot.startedAt {
@@ -1938,12 +1941,12 @@ extension ProxyService {
     let (followUp, sameOrder, restOfPickup): (Bool, Group?, Bool) = lock.withLockCompat {
       if pickupOnly { return (false, nil, false) }
       if let pickup = monitorPickup, pickup.key == key, pickup.remaining > 0,
-        received.timeIntervalSince(pickup.at) < burstWindow
+        received.timeIntervalSince(pickup.at) < batchWindow
       {
         monitorPickup = (key, pickup.remaining - 1, received)
         return (false, nil, true)
       }
-      if groups.contains(where: { $0.canTake(key: key, at: received, window: burstWindow) }) {
+      if groups.contains(where: { $0.canTake(key: key, at: received, window: batchWindow) }) {
         return (true, nil, false)
       }
       let candidates = groups.filter { $0.key == key && inProject($0, project) && inQueue($0) }
@@ -1964,6 +1967,8 @@ extension ProxyService {
         monitorLog("MONITOR \(number): the same data as \(other.code), but other images (canvas, mask or hints) and nothing was delivered since the last request: a new order")
       }
       let (job, isNew) = startJob(request, at: received, project: project, monitorMode: true)
+      let runGroup = job.group
+      context.closeFuture.whenComplete { _ in runGroup.touch(at: Date()) }
       monitorLog("MONITOR \(number): \(followUp ? "run \(job.runIndex) of" : "order") \(job.code) started in \(project.map { Self.projectLabel($0) } ?? "an unknown project")")
 
       if isNew {
@@ -2479,12 +2484,12 @@ extension ProxyService {
     return lock.withLockCompat { () -> (StatusRegistry.Entry?, String)? in
       let mine = groups.filter { !$0.shelved && $0.origin?.key == origin?.key }
       if let burst = oldPickup, burst.key == key, burst.partition == origin?.key, burst.remaining > 0,
-        time.timeIntervalSince(burst.at) < burstWindow
+        time.timeIntervalSince(burst.at) < batchWindow
       {
         oldPickup = (key, burst.partition, burst.remaining - 1, time)
         return (nil, "the rest of a Batch Count burst of a pickup")
       }
-      if mine.contains(where: { $0.canTake(key: key, at: time, window: burstWindow) }) { return nil }
+      if mine.contains(where: { $0.canTake(key: key, at: time, window: batchWindow) }) { return nil }
 
       let matching = mine.filter {
         $0.key == key && inQueue($0) && !Self.orderChanged(of: $0, in: request, byApp: canvasFromApp)

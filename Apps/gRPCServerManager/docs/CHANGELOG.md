@@ -9,6 +9,14 @@ Notable changes to this project will be documented in this file.
 
 ---
 
+## [0.1.6] - 2026-12-06
+
+### Fixed
+
+- **Batch Count with a large reference image (for example a 4k PNG):** the runs stay one order. Before, the later runs were taken for pickups of the first, which added receipts to the history and removed runs from the queue. A run now joins an unfinished order up to 15 seconds after the answer to the previous run (was 3).
+
+---
+
 ## [0.1.5] - 2026-12-03
 
 ### Changed

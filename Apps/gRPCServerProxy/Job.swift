@@ -121,6 +121,10 @@ final class Group {
     }
   }
 
+  func touch(at time: Date) {
+    lock.withLock { _lastMemberAt = max(_lastMemberAt, time) }
+  }
+
   func canTake(key: String, at time: Date, window: TimeInterval) -> Bool {
     lock.withLock {
       !_closed && self.key == key && _jobs.count < expected && time.timeIntervalSince(_lastMemberAt) < window
