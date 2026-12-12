@@ -9,6 +9,17 @@ Notable changes to this project will be documented in this file.
 
 ---
 
+## [0.1.7] - 2026-12-12
+
+### Changed
+
+- **Settings take effect at once.** The server and the proxy read their settings only when they start; the manager now restarts the process that needs the new value, when a value really changes and the process runs. The log says `[Settings] … changed: restarting …`.
+  - **Server restart** (the proxy goes down with the server and comes back with it): **Debug Logging**, **Model Browser**, **TLS**, **Port**, **Shared Secret**, **Models Path**, **Binary Path**, **Weights Cache Size**. A generation that is computing (seen with **Use Proxy** on) is never aborted: the restart waits until it is done. Orders that only wait in the queue are not counted, and without the proxy the manager cannot see running generations and restarts at once. If you stopped the server, nothing is started.
+  - **Proxy restart** (with **Use Proxy** on): **Proxy Port**, **Queue Draw Things**, **Issue Receipt**, **Sync History**. Waits in the same way.
+- **Debug Logging** now also reaches the server: switching it while the server runs restarts the server with or without `--debug` (before, only the log file was opened or closed).
+
+---
+
 ## [0.1.6] - 2026-12-06
 
 ### Fixed

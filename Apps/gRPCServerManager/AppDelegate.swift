@@ -428,7 +428,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func serverLaunched() {
         UserDefaults.standard.set(true, forKey: kAutoRestart)
         let models = UserDefaults.standard.string(forKey: kModelsPath) ?? defaultModelsPath
-        if UserDefaults.standard.bool(forKey: kDebug) { openDebugLog(models: models) }
+        if UserDefaults.standard.bool(forKey: kDebug) {
+            openDebugLog(models: models)
+        } else {
+            closeDebugLog()
+        }
         startGCTimer(modelsDir: models)
     }
 
@@ -605,6 +609,92 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         server.stop()
     }
 
+    private var serverRestartPending = false
+    private var proxyRestartPending = false
+
+    private func waitUntilStopped(_ processes: [ManagedProcess], then action: @escaping () -> Void) {
+        var waited = 0.0
+        func poll() {
+            if processes.contains(where: { $0.isBusy }) && waited < 15 {
+                waited += 0.2
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { poll() }
+            } else {
+                action()
+            }
+        }
+        poll()
+    }
+
+    private var runningRuns: Int {
+        guard proxy.isRunning else { return 0 }
+        return ((try? FileManager.default.contentsOfDirectory(atPath: proxyStateDirectory + "/open")) ?? [])
+            .count
+    }
+
+    private func waitUntilIdle(
+        while wanted: @escaping () -> Bool, then action: @escaping (_ proceed: Bool) -> Void
+    ) {
+        func poll() {
+            guard wanted() else { return action(false) }
+            if runningRuns > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { poll() }
+            } else {
+                action(true)
+            }
+        }
+        poll()
+    }
+
+    private func restartServer(after setting: String) {
+        guard server.isBusy, !serverRestartPending else { return }
+        serverRestartPending = true
+        proxyRestartPending = false
+        serverLog.append(
+            runningRuns > 0
+                ? "[Settings] \(setting) changed: the server restarts when the running job is done.\n"
+                : "[Settings] \(setting) changed: restarting the server.\n")
+        waitUntilIdle(while: { [weak self] in self?.server.isBusy == true }) { [weak self] proceed in
+            guard let self = self else { return }
+            guard proceed else {
+                self.serverRestartPending = false
+                return
+            }
+            self.serverLog.append("[Settings] Restarting the server.\n")
+            self.terminateServerProcess()
+            self.waitUntilStopped([self.server, self.proxy]) {
+                self.serverRestartPending = false
+                if UserDefaults.standard.bool(forKey: self.kAutoRestart) { self.startServer() }
+            }
+        }
+    }
+
+    private func restartProxy(after setting: String) {
+        guard useProxy, server.isRunning, !serverRestartPending, !proxyRestartPending else { return }
+        proxyRestartPending = true
+        proxyLog.append(
+            runningRuns > 0
+                ? "[Settings] \(setting) changed: the proxy restarts when the running job is done.\n"
+                : "[Settings] \(setting) changed: restarting the proxy.\n")
+        waitUntilIdle(
+            while: { [weak self] in
+                guard let self = self else { return false }
+                return self.proxyRestartPending && self.useProxy && self.server.isRunning
+            }
+        ) { [weak self] proceed in
+            guard let self = self else { return }
+            guard proceed else {
+                self.proxyRestartPending = false
+                return
+            }
+            self.proxyLog.append("[Settings] Restarting the proxy.\n")
+            self.proxy.stop()
+            self.waitUntilStopped([self.proxy]) {
+                self.proxyRestartPending = false
+                if self.useProxy && self.server.isRunning { self.startProxy() }
+            }
+        }
+    }
+
     private func openDebugLog(models: String) {
         let logPath = URL(fileURLWithPath: models).appendingPathComponent("grpc-server-debug.log").path
         FileManager.default.createFile(atPath: logPath, contents: nil)
@@ -636,33 +726,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let newVal = !UserDefaults.standard.bool(forKey: kModelBrowser)
         UserDefaults.standard.set(newVal, forKey: kModelBrowser)
         sender.state = newVal ? .on : .off
+        restartServer(after: "Model Browser")
     }
 
     @objc private func toggleTLS(_ sender: NSMenuItem) {
         let newVal = !UserDefaults.standard.bool(forKey: kTLS)
         UserDefaults.standard.set(newVal, forKey: kTLS)
         sender.state = newVal ? .on : .off
+        restartServer(after: "TLS")
     }
 
     @objc private func toggleDebug(_ sender: NSMenuItem) {
         let newVal = !UserDefaults.standard.bool(forKey: kDebug)
         UserDefaults.standard.set(newVal, forKey: kDebug)
         sender.state = newVal ? .on : .off
-
-        if server.isRunning {
-            if newVal {
-                openDebugLog(
-                    models: UserDefaults.standard.string(forKey: kModelsPath) ?? defaultModelsPath)
-            } else {
-                closeDebugLog()
-            }
-        }
+        restartServer(after: "Debug Logging")
     }
 
     @objc private func setWeightsCache(_ sender: NSMenuItem) {
+        let changed = UserDefaults.standard.integer(forKey: kWeightsCache) != sender.tag
         UserDefaults.standard.set(sender.tag, forKey: kWeightsCache)
         sender.menu?.items.forEach { $0.state = .off }
         sender.state = .on
+        if changed { restartServer(after: "Weights Cache Size") }
     }
 
     @objc private func setPort() {
@@ -678,6 +764,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if alert.runModal() == .alertFirstButtonReturn {
             if let val = Int(tf.stringValue), val > 0 && val < 65536 {
                 UserDefaults.standard.set(val, forKey: kPort)
+                if val != current { restartServer(after: "Port") }
             }
         }
     }
@@ -699,6 +786,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 UserDefaults.standard.set(v, forKey: kSharedSecret)
             }
+            if v != current { restartServer(after: "Shared Secret") }
         }
     }
 
@@ -781,6 +869,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         UserDefaults.standard.set(newVal, forKey: kFixHistory)
         sender.state = newVal ? .on : .off
+        restartProxy(after: "Sync History")
     }
 
     @objc private func toggleQueueDrawThings(_ sender: NSMenuItem) {
@@ -788,26 +877,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(newVal, forKey: kQueueDrawThings)
         sender.state = newVal ? .on : .off
         updateStatusUI()
+        restartProxy(after: "Queue Draw Things")
     }
 
     @objc private func toggleIssueReceipt(_ sender: NSMenuItem) {
         let newVal = !UserDefaults.standard.bool(forKey: kIssueReceipt)
         UserDefaults.standard.set(newVal, forKey: kIssueReceipt)
         sender.state = newVal ? .on : .off
+        restartProxy(after: "Issue Receipt")
     }
 
     @objc private func setProxyPort() {
+        let current = proxyPort
         let alert = NSAlert()
         alert.messageText = L10n.setProxyPortTitle
         alert.informativeText = L10n.setProxyPortInfo
         alert.addButton(withTitle: L10n.ok)
         alert.addButton(withTitle: L10n.cancel)
-        let tf = NSTextField(string: String(proxyPort))
+        let tf = NSTextField(string: String(current))
         tf.frame = NSRect(x: 0, y: 0, width: 200, height: 24)
         alert.accessoryView = tf
         if alert.runModal() == .alertFirstButtonReturn {
             if let val = Int(tf.stringValue), val > 0 && val < 65536 {
                 UserDefaults.standard.set(val, forKey: kProxyPort)
+                if val != current { restartProxy(after: "Proxy Port") }
             }
         }
     }
@@ -826,6 +919,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             let saved = UserDefaults.standard.string(forKey: self.kModelsPath)
             self.serverLog.append("[Settings] Saved modelsPath: \(saved ?? "nil")\n")
+            if url.path != currentPath { restartServer(after: "Models Path") }
         }
     }
 
@@ -840,6 +934,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if panel.runModal() == .OK, let url = panel.url {
             UserDefaults.standard.set(url.path, forKey: self.kBinPath)
             UserDefaults.standard.synchronize()
+            if url.path != currentPath { restartServer(after: "Binary Path") }
         }
     }
 
