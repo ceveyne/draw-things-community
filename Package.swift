@@ -17,14 +17,14 @@ let package = Package(
   ],
   dependencies: [
     .package(
-      url: "https://github.com/liuliu/ccv.git", revision: "aac7a6710ed43d40146cd32b7dd33c826216037c"
+      url: "https://github.com/liuliu/ccv.git", revision: "30694406706d017720cdcef073b0ec3954e6a924"
     ),
     .package(
       url: "https://github.com/liuliu/s4nnc.git",
-      revision: "3541acf0f70c39b15cd8194117e107fa5e1655b2"),
+      revision: "6ed7229d3c16009897c78352e11b66d84bba70b2"),
     .package(
       url: "https://github.com/liuliu/dflat.git",
-      revision: "09f3e7440d0b4bcab95952188aaa5f71dc6f8e90"),
+      revision: "ebaa395e885fa150432967164b8b92815fdf9717"),
     .package(
       url: "https://github.com/liuliu/swift-fickling.git",
       revision: "5c982bf479c4cdf8c7f72002cd79ec88b553ab34"),
