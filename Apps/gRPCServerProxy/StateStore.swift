@@ -61,8 +61,11 @@ final class StateStore {
 
           if let current = projects[key], current.confirmed, !confirmed { continue }
           var receipt: ProjectLocator.NodeRef? = nil
-          if let lineage = (object["rl"] as? NSNumber)?.int64Value, let logical = (object["rt"] as? NSNumber)?.int64Value {
-            receipt = ProjectLocator.NodeRef(lineage: lineage, logicalTime: logical)
+
+          if let lineage = (object["rl"] as? NSNumber)?.int64Value, let logical = (object["rt"] as? NSNumber)?.int64Value,
+            let wall = (object["rw"] as? NSNumber)?.int64Value
+          {
+            receipt = ProjectLocator.NodeRef(lineage: lineage, logicalTime: logical, wallClock: wall)
           }
           projects[key] = Project(key: key, project: name, confirmed: confirmed, receipt: receipt, at: date)
         default:
@@ -114,6 +117,7 @@ final class StateStore {
     if let receipt = project.receipt {
       object["rl"] = receipt.lineage
       object["rt"] = receipt.logicalTime
+      object["rw"] = receipt.wallClock
     }
     return encode(object)
   }

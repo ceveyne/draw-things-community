@@ -12,6 +12,7 @@ enum HistoryVerifier {
     let run: Int
     let index: Int
     let count: Int
+    let seed: UInt32
     let record: ResultStore.Record
     let tensor: Tensor<FloatType>
   }
@@ -110,8 +111,7 @@ enum HistoryVerifier {
         check("configuration of the request is known", false, "the record has none")
       }
 
-      var seed = frame.record.seed
-      for _ in 0..<frame.index { seed = HistoryFixer.nextSeed(after: seed) }
+      let seed = frame.seed
       var nodeSeed: UInt64?
       if case .scalar(let bits, _)? = node.table[HistoryCorrector.slot("seed")] { nodeSeed = bits }
       check("seed \(seed)", nodeSeed == UInt64(seed), "node has \(nodeSeed.map { String($0) } ?? "none")")
@@ -185,9 +185,14 @@ enum HistoryVerifier {
       let tensors = ProxyService.completeImagePayloads(of: payload.responses()).compactMap {
         Tensor<FloatType>(data: $0, using: [.zip, .fpzip])
       }
+      let video = MediaSaver.isVideo(
+        completeImages: tensors.count, hasAudio: record.hasAudio ?? false, configuration: record.configuration,
+        model: record.model)
       for (index, tensor) in tensors.enumerated() {
         frames.append(
-          Frame(code: record.groupCode, run: record.runIndex, index: index, count: tensors.count, record: record, tensor: tensor))
+          Frame(
+            code: record.groupCode, run: record.runIndex, index: index, count: tensors.count,
+            seed: HistoryFixer.seed(of: index, run: record.seed, video: video), record: record, tensor: tensor))
       }
     }
     return frames

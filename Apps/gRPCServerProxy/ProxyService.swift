@@ -1041,11 +1041,12 @@ final class ProxyService: ImageGenerationServiceProvider {
     if let started = snapshot.startedAt, let finished = snapshot.finishedAt {
       seconds = finished.timeIntervalSince(started)
     }
-    let assignment = locator?.assignment(of: entry.job.group.id)
     var item = HistoryFixer.Item(
       code: entry.job.code, runIndex: entry.job.runIndex,
       images: Self.completeImagePayloads(of: entry.responses).count, seed: entry.job.seed,
-      seconds: seconds, receipt: assignment?.receipt, receiptProject: assignment?.project)
+      seconds: seconds,
+      video: MediaSaver.isVideo(
+        responses: entry.responses, configuration: entry.job.requestConfiguration, model: entry.job.model))
     item.fingerprints = Self.fingerprints(of: entry.responses)
     if let configuration = entry.job.requestConfiguration {
       item.request = HistoryFixer.RequestData(
@@ -2024,23 +2025,7 @@ extension ProxyService {
       noteResultDelivery(client: "local", at: Date())
       monitorLog("MONITOR \(number): delivering \(imageCount) \(imageCount == 1 ? "image" : "images") of \(codes.joined(separator: ", ")); history nodes \(historyFixer != nil ? "are rebuilt from the requests of the jobs" : "are left as the app makes them (Fix History is off)")")
 
-      fixerItems = delivered.map { entry -> HistoryFixer.Item in
-        let snapshot = entry.job.snapshot()
-        var seconds: Double? = nil
-        if let started = snapshot.startedAt, let finished = snapshot.finishedAt {
-          seconds = finished.timeIntervalSince(started)
-        }
-        var item = HistoryFixer.Item(
-          code: entry.job.code, runIndex: entry.job.runIndex,
-          images: Self.completeImagePayloads(of: entry.responses).count, seed: entry.job.seed,
-          seconds: seconds, receipt: nil, receiptProject: nil)
-        item.fingerprints = Self.fingerprints(of: entry.responses)
-        if let configuration = entry.job.requestConfiguration {
-          item.request = HistoryFixer.RequestData(
-            configuration: configuration, prompt: entry.job.prompt, negativePrompt: entry.job.negativePrompt ?? "")
-        }
-        return item
-      }
+      fixerItems = delivered.map { historyItem(for: $0) }
       for entry in delivered {
         for response in entry.responses { context.sendResponse(response, promise: nil) }
       }
@@ -2328,8 +2313,7 @@ extension ProxyService {
         guard assignment.project == project else { continue }
         let undo = self.undoFile
         let outcome = NodeDeleter.delete(
-          project: locator.path(of: assignment.project), lineage: node.lineage, logicalTime: node.logicalTime,
-          newerBy: 2, undoFile: undo)
+          project: locator.path(of: assignment.project), node: node, newerBy: 2, undoFile: undo)
         switch outcome {
         case .deleted(let rows):
           locator.clearReceipt(for: group.id)
@@ -2424,9 +2408,9 @@ extension ProxyService {
     guard let data = job.requestConfiguration, !data.isEmpty else { return nil }
     let configuration = GenerationConfiguration.from(data: data)
     let finished = job.snapshot().finishedAt ?? Date()
+    let video = job.producesVideo
     return { index, width, height in
-      var seed = job.seed
-      for _ in 0..<index { seed = HistoryFixer.nextSeed(after: seed) }
+      let seed = HistoryFixer.seed(of: index, run: job.seed, video: video)
       return PNGMetadata.xmp(
         PNGMetadata.Info(
           prompt: job.prompt, negativePrompt: job.negativePrompt ?? "", configuration: configuration,

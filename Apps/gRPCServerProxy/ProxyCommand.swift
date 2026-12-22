@@ -199,7 +199,7 @@ struct ProxyCommand: ParsableCommand {
   @Flag(
     inversion: .prefixedNo,
     help:
-      "Rebuilds the history nodes of delivered images in the project from the receipts of their jobs: the app makes them from the request that fetched the images, so prompt, model, seed, size, steps and LoRAs are those of the query. Every change is journaled and undoable. Needs the state directory."
+      "Rebuilds the history nodes of delivered images in the project from the requests of their jobs: the app makes them from the request that fetched the images, so prompt, model, seed, size, steps and LoRAs are those of the query. Every change is journaled and undoable. Needs the state directory."
   )
   var syncHistory = true
 
@@ -404,7 +404,7 @@ struct ProxyCommand: ParsableCommand {
       historyFixer = HistoryFixer(locator: locator, journalDirectory: stateDirectory, logger: logger, correct: syncHistory)
     }
     if syncHistory, historyFixer != nil {
-      logger.info("History nodes of delivered images are rebuilt from the receipts of their jobs (--no-sync-history turns it off), journal: \(stateDirectory)/history-journal.jsonl")
+      logger.info("History nodes of delivered images are rebuilt from the requests of their jobs (--no-sync-history turns it off), journal: \(stateDirectory)/history-journal.jsonl")
     } else {
       logger.info("History nodes of delivered images are left as the app made them")
     }
@@ -552,7 +552,7 @@ struct ProxyCommand: ParsableCommand {
       let receipt = nodes[receiptPosition]
       let delivered = nodes[resultPosition]
       let fixed = HistoryCorrector.corrected(
-        delivered: delivered.table, receipt: receipt.table, seed: nil, generationSeconds: 41.5)
+        delivered: delivered.table, source: receipt.table, seed: nil, generationSeconds: 41.5)
       let before = HistoryCorrector.differences(delivered.table, receipt.table)
       check("node \(delivered.row.lineage)/\(delivered.row.logicalTime) intended node survives a round trip", HistoryCorrector.verify(fixed) == nil)
       let wrote = HistoryCorrector.replace(
@@ -578,14 +578,29 @@ struct ProxyCommand: ParsableCommand {
       let name = "Lab.sqlite3"
       let logger = Logger(label: "fixer")
       let locator = ProjectLocator(directory: projects, logger: logger)
+      let configuration = GenerationConfiguration(
+        id: 0, startWidth: 12, startHeight: 16, seed: 123_456_789, steps: 7, guidanceScale: 3.5,
+        model: "probe_model_f16.ckpt").toData()
+
+      let prompt = "made up for the probe \(UUID().uuidString)"
       func makeItems() -> [HistoryFixer.Item] {
-        zip(receipts, results).enumerated().map { index, pair in
-          var seed: UInt32 = 0
-          if case .scalar(let bits, _)? = nodes[pair.0].table[HistoryCorrector.slot("seed")] { seed = UInt32(bits) }
-          return HistoryFixer.Item(
-            code: "job\(index + 1)", runIndex: 1, images: 1, seed: seed, seconds: 41.5,
-            receipt: ProjectLocator.NodeRef(lineage: nodes[pair.0].row.lineage, logicalTime: nodes[pair.0].row.logicalTime),
-            receiptProject: name)
+        results.indices.map { index in
+          var item = HistoryFixer.Item(
+            code: "job\(index + 1)", runIndex: 1, images: 1, seed: UInt32(1000 + index), seconds: 41.5, video: false)
+          item.request = HistoryFixer.RequestData(configuration: configuration, prompt: prompt, negativePrompt: "")
+          return item
+        }
+      }
+      var expected = rows.map { $0.blob }
+      let request = try HistoryCorrector.decodeConfiguration(configuration)
+      for (index, position) in results.enumerated() {
+        let delivered = nodes[position]
+        let source = HistoryCorrector.synthetic(
+          delivered: delivered.table, configuration: request, prompt: prompt, negativePrompt: "", pointer: nil)
+        let fixed = HistoryCorrector.corrected(
+          delivered: delivered.table, source: source, seed: UInt32(1000 + index), generationSeconds: 41.5)
+        if let row = rows.firstIndex(where: { $0.lineage == delivered.row.lineage && $0.logicalTime == delivered.row.logicalTime }) {
+          expected[row] = HistoryCorrector.encode(fixed)
         }
       }
       let resultWall = Double(wall(nodes[results[0]].table)) / 1_000_000
@@ -608,8 +623,7 @@ struct ProxyCommand: ParsableCommand {
       sqlite3_open_v2(projects + "/" + name, &db, SQLITE_OPEN_READONLY, nil)
       let fixedRows = HistoryCorrector.rows(in: db!)
       sqlite3_close(db)
-      let expectedRows = HistoryCorrector.rows(in: copy)
-      check("the fixer's nodes equal those of the corrected copy, byte for byte", fixedRows.map { $0.blob } == expectedRows.map { $0.blob })
+      check("the fixer's nodes are the ones built from the requests, byte for byte", fixedRows.map { $0.blob } == expected)
 
       let journal = (try? String(contentsOfFile: state + "/history-journal.jsonl", encoding: .utf8)) ?? ""
       let lines = journal.split(separator: "\n")
@@ -890,6 +904,14 @@ struct ProxyCommand: ParsableCommand {
       print("cannot copy \(source)")
       return
     }
+
+    var keeper: OpaquePointer?
+    guard sqlite3_open_v2(path, &keeper, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let database = keeper else {
+      print("cannot open \(path)")
+      return
+    }
+    defer { sqlite3_close(database) }
+    sqlite3_exec(database, "SELECT COUNT(*) FROM tensorhistorynode", nil, nil, nil)
     func count(_ table: String) -> Int {
       var handle: OpaquePointer?
       guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return -1 }
@@ -902,14 +924,63 @@ struct ProxyCommand: ParsableCommand {
     let tables = ["tensorhistorynode", "tensorhistorynode__f86", "tensordata", "tensordata__f20", "thumbnailhistorynode", "thumbnailhistoryhalfnode", "tensors"]
     let before = tables.map(count)
     let undo = URL(fileURLWithPath: folder + "/undo.sql")
-    let first = NodeDeleter.delete(project: path, lineage: 1, logicalTime: 3, newerBy: 0, undoFile: undo)
+
+    var target: ProjectLocator.NodeRef?
+    var neighbour: ProjectLocator.NodeRef?
+    var early: ProjectLocator.NodeRef?
+
+    func reference(_ lineage: Int64, _ logicalTime: Int64) -> ProjectLocator.NodeRef? {
+      guard let blob = HistoryCorrector.blob(in: database, lineage: lineage, logicalTime: logicalTime),
+        let node = try? HistoryCorrector.decode(blob),
+        case .scalar(let bits, _)? = node[HistoryCorrector.slot("wall_clock")]
+      else { return nil }
+      return ProjectLocator.NodeRef(lineage: lineage, logicalTime: logicalTime, wallClock: Int64(bitPattern: bits))
+    }
+    let ids = HistoryVerifier.tensorIdsOfNodes(in: database)
+    var owners = [Int64: Int]()
+    for id in ids.values.flatMap({ Set($0) }) { owners[id, default: 0] += 1 }
+    var previews = [Int64: Int]()
+    var all = [(row: HistoryCorrector.Row, preview: Int64)]()
+    for row in HistoryCorrector.rows(in: database) {
+      guard let table = try? HistoryCorrector.decode(row.blob) else { continue }
+      var preview: Int64 = 0
+      if case .scalar(let bits, _)? = table[HistoryCorrector.slot("preview_id")] { preview = Int64(bitPattern: bits) }
+      previews[preview, default: 0] += 1
+      all.append((row, preview))
+    }
+    for (row, preview) in all where preview != 0 && previews[preview] == 1 {
+      let data = ids[HistoryVerifier.NodeKey(lineage: row.lineage, logicalTime: row.logicalTime)] ?? []
+      guard data.contains(where: { owners[$0] == 1 }), let next = reference(row.lineage, row.logicalTime + 1)
+      else { continue }
+      target = reference(row.lineage, row.logicalTime)
+      neighbour = next
+      break
+    }
+    early = all.compactMap { reference($0.row.lineage, $0.row.logicalTime) }.min { $0.wallClock < $1.wallClock }
+    guard let node = target, let neighbour = neighbour, let early = early else {
+      print("FAILED the project has no node with a picture of its own and a following node")
+      return
+    }
+    var gone = node
+    gone.wallClock = 1
+    let stale = NodeDeleter.delete(project: path, node: gone, newerBy: 0, undoFile: undo)
+    var kept = false
+    if case .skipped = stale { kept = true }
+    check("what moved into the position of a node is not deleted: \(stale)", kept && tables.map(count) == before)
+
+    var moved = node
+    moved.logicalTime += 1
+    let first = NodeDeleter.delete(project: path, node: moved, newerBy: 0, undoFile: undo)
     var deleted = false
     if case .deleted = first { deleted = true }
     check("the node is deleted: \(first)", deleted)
+    check(
+      "it was found by its wall clock, its neighbour stays",
+      reference(node.lineage, node.logicalTime) == nil && reference(neighbour.lineage, neighbour.logicalTime) == neighbour)
     let after = tables.map(count)
     check("the node and its index row are gone", after[0] == before[0] - 1 && after[1] == before[1] - 1)
     check("its data, thumbnails and picture are gone: \(before) -> \(after)", after[2] < before[2] && after[4] == before[4] - 1 && after[5] == before[5] - 1 && after[6] < before[6])
-    let again = NodeDeleter.delete(project: path, lineage: 1, logicalTime: 3, newerBy: 0, undoFile: undo)
+    let again = NodeDeleter.delete(project: path, node: node, newerBy: 0, undoFile: undo)
     var skipped = false
     if case .skipped = again { skipped = true }
     check("a second deletion finds nothing", skipped)
@@ -924,7 +995,7 @@ struct ProxyCommand: ParsableCommand {
     }
     check("the undo journal puts everything back: \(tables.map(count))", tables.map(count) == before)
 
-    let strict = NodeDeleter.delete(project: path, lineage: 0, logicalTime: 109, newerBy: 100_000, undoFile: nil)
+    let strict = NodeDeleter.delete(project: path, node: early, newerBy: 10_000_000_000, undoFile: nil)
     var refused = false
     if case .skipped = strict { refused = true }
     check("a node is not deleted while the app may still show it: \(strict)", refused)
@@ -968,7 +1039,7 @@ struct ProxyCommand: ParsableCommand {
       check("the point of the prompt is found: \(pointer.map { "\($0.lineage)/\($0.edits)" } ?? "none")", pointer != nil)
       let synthetic = HistoryCorrector.synthetic(
         delivered: table, configuration: decoded, prompt: target.positive, negativePrompt: target.negative, pointer: pointer)
-      let fixed = HistoryCorrector.corrected(delivered: table, receipt: synthetic, seed: 987_654_321, generationSeconds: 12.5)
+      let fixed = HistoryCorrector.corrected(delivered: table, source: synthetic, seed: 987_654_321, generationSeconds: 12.5)
       check("the node survives a round trip", HistoryCorrector.verify(fixed) == nil)
       func scalar(_ name: String) -> UInt64? {
         if case .scalar(let bits, _)? = fixed[HistoryCorrector.slot(name)] { return bits }
@@ -999,7 +1070,89 @@ struct ProxyCommand: ParsableCommand {
     } catch {
       check("the probe could not run: \(error)", false)
     }
+    checkLongVideo(path, check: check)
     print(failures == 0 ? "MONITOR HISTORY PROBE PASSED" : "MONITOR HISTORY PROBE: \(failures) FAILURES")
+  }
+
+  private func checkLongVideo(_ source: String, check: (String, Bool) -> Void) {
+    let sandbox = NSTemporaryDirectory() + "long-video-\(UUID().uuidString)"
+    defer { try? FileManager.default.removeItem(atPath: sandbox) }
+    let projects = sandbox + "/projects"
+    let name = "Lab.sqlite3"
+    let path = projects + "/" + name
+    do {
+      try FileManager.default.createDirectory(atPath: projects, withIntermediateDirectories: true)
+      try FileManager.default.copyItem(atPath: source, toPath: path)
+      if FileManager.default.fileExists(atPath: source + "-wal") {
+        try FileManager.default.copyItem(atPath: source + "-wal", toPath: path + "-wal")
+      }
+    } catch {
+      check("the project can be copied: \(error)", false)
+      return
+    }
+    var handle: OpaquePointer?
+    guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let database = handle else { return }
+    defer { sqlite3_close(database) }
+    func scalar(_ table: NodeTable, _ name: String) -> UInt64 {
+      if case .scalar(let bits, _)? = table[HistoryCorrector.slot(name)] { return bits }
+      return 0
+    }
+    let nodes = HistoryCorrector.rows(in: database).compactMap { row in
+      (try? HistoryCorrector.decode(row.blob)).map { (row: row, table: $0) }
+    }
+    let clips = Dictionary(grouping: nodes.filter { scalar($0.table, "clip_id") != 0 }) {
+      "\($0.row.lineage)/\(scalar($0.table, "clip_id"))"
+    }
+    guard
+      let clip = clips.values.filter({ $0.count > 80 }).map({ $0.sorted { $0.row.logicalTime < $1.row.logicalTime } })
+        .max(by: { scalar($0[0].table, "wall_clock") < scalar($1[0].table, "wall_clock") })
+    else {
+      print("SKIPPED long video: the project has none with more than 80 frames")
+      return
+    }
+
+    let written = scalar(clip[clip.count - 1].table, "wall_clock")
+    for node in nodes where scalar(node.table, "wall_clock") > written {
+      sqlite3_exec(
+        database, "DELETE FROM tensorhistorynode WHERE __pk0 = \(node.row.lineage) AND __pk1 = \(node.row.logicalTime)",
+        nil, nil, nil)
+    }
+    let ids = HistoryVerifier.tensorIdsOfNodes(in: database)
+    var fingerprints = [Data]()
+    DynamicGraph().openStore(path, flags: [.readOnly]) { store in
+      for node in clip {
+        let key = HistoryVerifier.NodeKey(lineage: node.row.lineage, logicalTime: node.row.logicalTime)
+        guard let id = ids[key]?.first, let stored = store.read("tensor_history_\(id)", codec: [.fpzip, .zip]) else { continue }
+        fingerprints.append(HistoryVerifier.fingerprint(of: Tensor<FloatType>(from: stored)))
+      }
+    }
+    check("the pictures of the \(clip.count) frames are read", fingerprints.count == clip.count)
+    var item = HistoryFixer.Item(
+      code: "video", runIndex: 1, images: clip.count, seed: 424_242, seconds: 41.5, video: true)
+    item.fingerprints = fingerprints
+    item.request = HistoryFixer.RequestData(
+      configuration: GenerationConfiguration(id: 0, seed: 424_242, steps: 7, model: "probe_model_f16.ckpt").toData(),
+      prompt: "made up for the probe \(UUID().uuidString)", negativePrompt: "")
+    let logger = Logger(label: "fixer")
+    let fixer = HistoryFixer(
+      locator: ProjectLocator(directory: projects, logger: logger), journalDirectory: sandbox + "/state", logger: logger,
+      delays: [0.2])
+    let started = Date()
+    let sentAt = Date(timeIntervalSince1970: Double(scalar(clip[0].table, "wall_clock")) / 1_000_000 - 0.3)
+    fixer.expect(items: [item], project: name, sentAt: sentAt, closing: 0)
+    var rebuilt = 0
+    while rebuilt < clip.count && Date().timeIntervalSince(started) < 60 {
+      Thread.sleep(forTimeInterval: 0.5)
+      rebuilt = clip.filter { node in
+        guard let blob = HistoryCorrector.blob(in: database, lineage: node.row.lineage, logicalTime: node.row.logicalTime),
+          let table = try? HistoryCorrector.decode(blob)
+        else { return false }
+        return scalar(table, "seed") == 424_242 && scalar(table, "steps") == 7
+      }.count
+    }
+    check(
+      "all \(clip.count) frames are rebuilt with the seed of the run: \(rebuilt) after \(String(format: "%.1f", Date().timeIntervalSince(started))) s",
+      rebuilt == clip.count)
   }
 
   func runMonitorProbe() {

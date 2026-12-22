@@ -10,8 +10,7 @@ final class HistoryFixer {
     let seed: UInt32
     let seconds: Double?
 
-    let receipt: ProjectLocator.NodeRef?
-    let receiptProject: String?
+    let video: Bool
 
     var request: RequestData? = nil
 
@@ -32,6 +31,8 @@ final class HistoryFixer {
   static let journalAge: TimeInterval = 14 * 24 * 3600
 
   static let burstMicros: Int64 = 5_000
+
+  private static let laterNodes = 80
 
   private let delays: [Double]
 
@@ -98,7 +99,7 @@ final class HistoryFixer {
     let wallClock = HistoryCorrector.slot("wall_clock")
     let since = Int64(sentAt.timeIntervalSince1970 * 1_000_000) - 1_000_000
     var recent = [(row: HistoryCorrector.Row, table: NodeTable, wall: Int64)]()
-    for row in HistoryCorrector.rows(in: database, newest: 80) {
+    for row in HistoryCorrector.rows(in: database, newest: expected + Self.laterNodes) {
       guard let table = try? HistoryCorrector.decode(row.blob), case .scalar(let bits, _)? = table[wallClock] else { continue }
       let wall = Int64(bitPattern: bits)
       if wall >= since { recent.append((row, table, wall)) }
@@ -135,22 +136,30 @@ final class HistoryFixer {
     }
 
     if closing > 0, let node = burst.last {
-      onClosing?(ProjectLocator.NodeRef(lineage: node.row.lineage, logicalTime: node.row.logicalTime), node.table)
+      onClosing?(
+        ProjectLocator.NodeRef(lineage: node.row.lineage, logicalTime: node.row.logicalTime, wallClock: node.wall),
+        node.table)
     }
     guard correct else { return true }
     var position = 0
     for item in items {
-      var seed = item.seed
       for imageIndex in 0..<item.images {
         let node = burst[position]
         position += 1
         fix(
-          node: node.row, table: node.table, item: item, imageIndex: imageIndex, seed: seed, project: project,
-          path: path, in: database)
-        seed = Self.nextSeed(after: seed)
+          node: node.row, table: node.table, item: item, imageIndex: imageIndex,
+          seed: Self.seed(of: imageIndex, run: item.seed, video: item.video), project: project, path: path,
+          in: database)
       }
     }
     return true
+  }
+
+  static func seed(of index: Int, run seed: UInt32, video: Bool) -> UInt32 {
+    guard !video else { return seed }
+    var result = seed
+    for _ in 0..<index { result = nextSeed(after: result) }
+    return result
   }
 
   static func nextSeed(after seed: UInt32) -> UInt32 {
@@ -175,51 +184,32 @@ final class HistoryFixer {
         return
       }
     }
-    var origin = ""
-    let receipt: NodeTable
+    guard let request = item.request else {
+      warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name) left as it is: the request of the job is not known")
+      return
+    }
     do {
-
-      var template: NodeTable? = nil
-      if item.request == nil || item.receipt != nil {
-        if let reference = item.receipt, item.receiptProject == project,
-          let receiptBlob = HistoryCorrector.blob(in: database, lineage: reference.lineage, logicalTime: reference.logicalTime)
-        {
-          template = try HistoryCorrector.decode(receiptBlob)
-          origin = "the receipt \(reference.lineage)/\(reference.logicalTime)"
-        } else if item.request == nil {
-          if let reference = item.receipt, item.receiptProject == project {
-            warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name) left as it is: the receipt \(reference.lineage)/\(reference.logicalTime) is gone")
-          } else {
-            warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name) left as it is: its receipt is not known in \(project)")
-          }
-          return
-        }
+      let configuration = try HistoryCorrector.decodeConfiguration(request.configuration)
+      let slotLineage = HistoryCorrector.slot("text_lineage")
+      let slotEdits = HistoryCorrector.slot("text_edits")
+      var current: (lineage: Int64, edits: Int64)? = nil
+      if case .scalar(let l, _)? = table[slotLineage], case .scalar(let e, _)? = table[slotEdits] {
+        current = (Int64(bitPattern: l), Int64(bitPattern: e))
       }
-      if let request = item.request, template == nil {
-        let configuration = try HistoryCorrector.decodeConfiguration(request.configuration)
-        let slotLineage = HistoryCorrector.slot("text_lineage")
-        let slotEdits = HistoryCorrector.slot("text_edits")
-        var current: (lineage: Int64, edits: Int64)? = nil
-        if case .scalar(let l, _)? = table[slotLineage], case .scalar(let e, _)? = table[slotEdits] {
-          current = (Int64(bitPattern: l), Int64(bitPattern: e))
-        }
-        let pointer = TextStream.pointer(
-          in: database, prompt: request.prompt, negativePrompt: request.negativePrompt, current: current)
-        if let pointer = pointer, let copy = TextStream.separate(pointer: pointer, in: database) {
-          note("HISTORY prompt lineage \(pointer.lineage) of \(project) copied to lineage \(copy): the app only reloads the text of an older lineage, so the nodes keep their prompt after the next app start")
-        }
-        if pointer == nil {
-          warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name): the prompt of the request is not in the prompt stream of \(project), the prompt of the node stays")
-        }
-        template = HistoryCorrector.synthetic(
-          delivered: table, configuration: configuration, prompt: request.prompt,
-          negativePrompt: request.negativePrompt, pointer: pointer)
-        origin = "its request (prompt stream point \(pointer.map { "\($0.lineage)/\($0.edits)" } ?? "unchanged"))"
+      let pointer = TextStream.pointer(
+        in: database, prompt: request.prompt, negativePrompt: request.negativePrompt, current: current)
+      if let pointer = pointer, let copy = TextStream.separate(pointer: pointer, in: database) {
+        note("HISTORY prompt lineage \(pointer.lineage) of \(project) copied to lineage \(copy): the app only reloads the text of an older lineage, so the nodes keep their prompt after the next app start")
       }
-      guard let template = template else { return }
-      receipt = template
+      if pointer == nil {
+        warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name): the prompt of the request is not in the prompt stream of \(project), the prompt of the node stays")
+      }
+      let template = HistoryCorrector.synthetic(
+        delivered: table, configuration: configuration, prompt: request.prompt,
+        negativePrompt: request.negativePrompt, pointer: pointer)
+      let origin = "its request (prompt stream point \(pointer.map { "\($0.lineage)/\($0.edits)" } ?? "unchanged"))"
       let fixed = HistoryCorrector.corrected(
-        delivered: table, receipt: receipt, seed: seed, generationSeconds: item.seconds)
+        delivered: table, source: template, seed: seed, generationSeconds: item.seconds)
       if let problem = HistoryCorrector.verify(fixed) {
         warn("HISTORY node \(row.lineage)/\(row.logicalTime) of \(name) left as it is: \(problem)")
         return

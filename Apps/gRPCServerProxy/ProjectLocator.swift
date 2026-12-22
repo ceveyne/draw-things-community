@@ -134,6 +134,7 @@ final class ProjectLocator {
   struct NodeRef: Equatable {
     var lineage: Int64
     var logicalTime: Int64
+    var wallClock: Int64
   }
 
   struct Assignment {
@@ -447,7 +448,7 @@ final class ProjectLocator {
         return (
           Assignment(
             project: candidate.name, quality: .confirmed,
-            receipt: NodeRef(lineage: match.lineage, logicalTime: match.logicalTime)),
+            receipt: NodeRef(lineage: match.lineage, logicalTime: match.logicalTime, wallClock: match.wallClockMicros)),
           "confirmed: \(candidate.name), node \(match.rowid), \(String(format: "%.1f", match.wallClock.timeIntervalSince(probe.sentAt))) s after the answer"
         )
       }

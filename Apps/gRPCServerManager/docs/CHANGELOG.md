@@ -9,6 +9,16 @@ Notable changes to this project will be documented in this file.
 
 ---
 
+## [0.1.8] - 2026-12-22
+
+### Fixed
+
+- **Sync History with Issue Receipt on:** a delivered image could get the prompt and settings of another picture, when pictures were deleted from the project between the order and the pickup. The node is now always rebuilt from the request of the job; the receipt is no longer used as a template.
+- **Sync History, videos:** videos with more than 80 frames were never corrected. Every frame of a video now gets the seed of its run, as the app files its own videos (before, each frame got another seed, also with **Save as…** as single PNG files).
+- **Deleting old receipts** (Issue Receipt switched off): a receipt is now recognised by the time it was written, not by its place in the history. Before, a picture that had moved into its place could be deleted. Receipts remembered by older versions are no longer deleted; remove them by hand.
+
+---
+
 ## [0.1.7] - 2026-12-12
 
 ### Changed

@@ -216,13 +216,13 @@ enum HistoryCorrector {
   }
 
   static func corrected(
-    delivered: NodeTable, receipt: NodeTable, seed: UInt32?, generationSeconds: Double?
+    delivered: NodeTable, source: NodeTable, seed: UInt32?, generationSeconds: Double?
   ) -> NodeTable {
     var result = NodeTable()
     let keptSlots = Set(kept.map { slot($0) })
     for (index, _) in NodeLayout.node.enumerated() {
-      let source = keptSlots.contains(index) ? delivered : receipt
-      if let value = source[index] { result[index] = value }
+      let table = keptSlots.contains(index) ? delivered : source
+      if let value = table[index] { result[index] = value }
     }
     if let seed = seed { result[slot("seed")] = .scalar(UInt64(seed), 4) }
     if let seconds = generationSeconds {
@@ -332,6 +332,18 @@ enum HistoryCorrector {
     guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
     let size = Int(sqlite3_column_bytes(statement, 0))
     return sqlite3_column_blob(statement, 0).map { Data(bytes: $0, count: size) }
+  }
+
+  static func row(in database: OpaquePointer, wallClock: Int64, lineage: Int64, logicalTime: Int64) -> Row? {
+    let field = slot("wall_clock")
+    func written(_ blob: Data) -> Bool {
+      guard let table = try? decode(blob), case .scalar(let bits, _)? = table[field] else { return false }
+      return Int64(bitPattern: bits) == wallClock
+    }
+    if let blob = blob(in: database, lineage: lineage, logicalTime: logicalTime), written(blob) {
+      return Row(lineage: lineage, logicalTime: logicalTime, blob: blob)
+    }
+    return rows(in: database).first { written($0.blob) }
   }
 
   static func replace(

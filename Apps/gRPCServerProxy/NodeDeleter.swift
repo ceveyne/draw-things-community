@@ -11,7 +11,7 @@ enum NodeDeleter {
   }
 
   static func delete(
-    project path: String, lineage: Int64, logicalTime: Int64, newerBy: TimeInterval, undoFile: URL?
+    project path: String, node reference: ProjectLocator.NodeRef, newerBy: TimeInterval, undoFile: URL?
   ) -> Outcome {
     var handle: OpaquePointer?
     guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db = handle else {
@@ -71,13 +71,15 @@ enum NodeDeleter {
     var committed = false
     defer { if !committed { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) } }
 
-    guard let blob = HistoryCorrector.blob(in: db, lineage: lineage, logicalTime: logicalTime),
-      let node = try? HistoryCorrector.decode(blob),
-      let rowid = ints("SELECT rowid FROM tensorhistorynode WHERE __pk0 = ? AND __pk1 = ?", [lineage, logicalTime]).first
-    else { return .skipped("the node \(lineage)/\(logicalTime) is not there") }
+    guard
+      let row = HistoryCorrector.row(
+        in: db, wallClock: reference.wallClock, lineage: reference.lineage, logicalTime: reference.logicalTime),
+      let node = try? HistoryCorrector.decode(row.blob),
+      let rowid = ints("SELECT rowid FROM tensorhistorynode WHERE __pk0 = ? AND __pk1 = ?", [row.lineage, row.logicalTime]).first
+    else { return .skipped("the node \(reference.lineage)/\(reference.logicalTime) is not there") }
+    let lineage = row.lineage
+    let logicalTime = row.logicalTime
 
-    var wallClock: Int64 = 0
-    if case .scalar(let bits, _)? = node[HistoryCorrector.slot("wall_clock")] { wallClock = Int64(bitPattern: bits) }
     let wall = HistoryCorrector.slot("wall_clock")
     var newest: Int64 = 0
     for row in HistoryCorrector.rows(in: db, newest: 40) {
@@ -85,7 +87,7 @@ enum NodeDeleter {
         newest = max(newest, Int64(bitPattern: bits))
       }
     }
-    guard newest - wallClock >= Int64(newerBy * 1_000_000) else {
+    guard newest - reference.wallClock >= Int64(newerBy * 1_000_000) else {
       return .skipped("no node was written after it yet")
     }
 
