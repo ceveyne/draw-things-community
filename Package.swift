@@ -17,11 +17,11 @@ let package = Package(
   ],
   dependencies: [
     .package(
-      url: "https://github.com/liuliu/ccv.git", revision: "30694406706d017720cdcef073b0ec3954e6a924"
+      url: "https://github.com/liuliu/ccv.git", revision: "e83d9bda46f5f27833a5ab1d164ba6aa4bb4c861"
     ),
     .package(
       url: "https://github.com/liuliu/s4nnc.git",
-      revision: "6ed7229d3c16009897c78352e11b66d84bba70b2"),
+      revision: "fb72a7733a1ee49d4136f14905306a65f95adad2"),
     .package(
       url: "https://github.com/liuliu/dflat.git",
       revision: "ebaa395e885fa150432967164b8b92815fdf9717"),
@@ -598,7 +598,8 @@ let package = Package(
     .target(
       name: "WebSearch",
       dependencies: [
-        .product(name: "SwiftSoup", package: "SwiftSoup")
+        "Utils",
+        .product(name: "SwiftSoup", package: "SwiftSoup"),
       ],
       path: "Libraries/WebSearch/Sources"
     ),
@@ -755,6 +756,7 @@ if FileManager.default.fileExists(atPath: localCodePath) {
     ),
     .target(
       name: "RemoteAPI",
+      dependencies: ["Utils"],
       path: "Libraries/RemoteAPI/Sources"
     ),
     .target(
@@ -921,7 +923,10 @@ if FileManager.default.fileExists(atPath: localCodePath) {
       name: "DeviceLink",
       dependencies: [
         "DataChannel",
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOPosix", package: "swift-nio"),
         .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+        .product(name: "GRPC", package: "grpc-swift"),
       ],
       path: "Libraries/DeviceLink",
       exclude: ["BUILD", "Protos", "Tests"],

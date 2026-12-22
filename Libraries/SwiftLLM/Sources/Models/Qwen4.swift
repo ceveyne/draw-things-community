@@ -1,6 +1,12 @@
 import Foundation
 import NNC
 
+#if canImport(SQLite3)
+  import SQLite3
+#else
+  import _SQLite3Shims
+#endif
+
 /// Qwen4-35B-A3B text decoder: ten blocks of three Gated DeltaNet layers and one Qwen Sparse
 /// Attention (QSA) layer, a softmax-routed MoE with a sigmoid-gated shared expert in every layer,
 /// four gated hyper-connection streams, and a hashed n-gram per-layer embedding (PLE) added to the
@@ -31,6 +37,8 @@ public struct Qwen4ModelConfiguration: Codable, Sendable {
   public var routedExperts = 8
   public var expertIntermediateSize = 512
   public var sharedIntermediateSize = 512
+  /// A layer with fewer slots than experts streams its routed weights through MoEWeightStreaming.
+  public var expertResidentSlots = Array(repeating: 256, count: 40)
   /// The decoder layer the PLE output joins, before its hyper-connection (`ple_layer_ids` [2] - 1).
   public var pleLayer = 1
   public var pleConvKernel = 4
@@ -65,10 +73,63 @@ public struct Qwen4ModelConfiguration: Codable, Sendable {
     return layerIndex % 4 != 3
   }
 
+  public func isStreamingLayer(_ layerIndex: Int) -> Bool {
+    expertResidentSlots[layerIndex] < expertCount
+  }
+
   /// The model inputs of one layer, after the shared ones (Qwen4CausalLM).
   public func layerInputCount(_ layerIndex: Int) -> Int {
     (layerIndex == pleLayer ? 2 : 0) + (isLinearAttentionLayer(layerIndex) ? 4 : 3)
   }
+}
+
+/// Keep the shared expert resident. Its projections follow the routed weights in the
+/// fused operators' parameter lists, under the same `.mlp.experts` prefix.
+public func Qwen4ResidentMappingSize(
+  checkpoint filePath: String, configuration: Qwen4ModelConfiguration
+) -> Int {
+  guard (0..<configuration.layers).contains(where: { configuration.isStreamingLayer($0) }) else {
+    return 0
+  }
+  var database: OpaquePointer?
+  defer { sqlite3_close(database) }
+  var trailer: OpaquePointer?
+  defer { sqlite3_finalize(trailer) }
+  var statement: OpaquePointer?
+  defer { sqlite3_finalize(statement) }
+  guard sqlite3_open_v2(filePath, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+    sqlite3_prepare_v2(database, "PRAGMA user_version", -1, &trailer, nil) == SQLITE_OK,
+    sqlite3_step(trailer) == SQLITE_ROW,
+    sqlite3_prepare_v2(database, "SELECT name, type, data FROM tensors", -1, &statement, nil)
+      == SQLITE_OK
+  else { return 1 }
+  let trailerOffset = Int(UInt32(truncatingIfNeeded: sqlite3_column_int64(trailer, 0)))
+  var end = 0
+  while sqlite3_step(statement) == SQLITE_ROW {
+    guard let name = sqlite3_column_text(statement, 0).map({ String(cString: $0) }),
+      name.hasPrefix("__text_model__["),
+      (sqlite3_column_int64(statement, 1) >> 32) & 0x1000_0000 != 0,
+      let data = sqlite3_column_blob(statement, 2)
+    else { continue }
+    if name.hasSuffix(".mlp.experts-0-0]") || name.hasSuffix(".mlp.experts-0-1]")
+      || name.hasSuffix(".mlp.experts.down_proj-0-0]"),
+      let layer = name.components(separatedBy: "layers.").last?.components(separatedBy: ".").first
+        .flatMap(Int.init), (0..<configuration.layers).contains(layer),
+      configuration.isStreamingLayer(layer)
+    {
+      continue
+    }
+    // Codecs with a block size lead with it, in a word of its own.
+    let bytes = Int(sqlite3_column_bytes(statement, 2))
+    guard bytes == 16 || bytes == 24 else { return 1 }
+    let offset = data.loadUnaligned(fromByteOffset: bytes - 16, as: UInt64.self)
+    let length = data.loadUnaligned(fromByteOffset: bytes - 8, as: UInt64.self)
+    end = max(end, trailerOffset + Int(offset) + Int(length))
+  }
+  // On Metal a tensor's buffer takes up whole pages, however short its stored bytes are, and
+  // has to fit inside the mapping. Elsewhere the limit is ignored.
+  let pageSize = Int(getpagesize())
+  return (end + pageSize - 1) & -pageSize
 }
 
 /// Qwen4-35B-A3B's vision tower: Qwen3.5 27B's (no DeepStack), merging into 2,048-wide rows.
@@ -194,6 +255,7 @@ private func Qwen4UpdatedStreams(
 public func Qwen4LinearAttention(
   prefix: String, x: Model.IO, convState: Model.IO, recurrentState: Model.IO,
   convStateNext: Model.IO, recurrentStateNext: Model.IO, tokenLength: Int,
+  stateCheckpointCount: Int = 0,
   configuration: Qwen4ModelConfiguration = .qwen4_35BA3B
 ) -> Model.IO {
   let keyHeads = configuration.linearKeyHeads
@@ -205,12 +267,14 @@ public func Qwen4LinearAttention(
   // One GEMM projects each token to [qkv | z | a | b].
   let width = convDim + valueDim + 2 * valueHeads
   let projected = Dense(count: width, noBias: true, name: "\(prefix).in_proj")(x)
-  let conv = CausalConvolution(kernelSize: kernel, silu: true, name: "\(prefix).conv1d")(
-    projected.reshaped([tokenLength, convDim], offset: [0, 0], strides: [width, 1]),
-    previousRows: convState)
+  let conv = CausalConvolution(
+    kernelSize: kernel, silu: true, stateCheckpointCount: stateCheckpointCount,
+    name: "\(prefix).conv1d")(
+      projected.reshaped([tokenLength, convDim], offset: [0, 0], strides: [width, 1]),
+      previousRows: convState)
   // A move writes into an input only through a view of it.
   let convWrite = conv.nextRows.moved(
-    to: convStateNext.reshaped(.NHWC(1, kernel - 1, 1, convDim)))
+    to: convStateNext.reshaped(.NHWC(1, kernel - 1 + stateCheckpointCount, 1, convDim)))
   func split(_ headOffset: Int, heads: Int) -> Model.IO {
     conv.output.reshaped(
       [1, tokenLength, heads, headDim], offset: [0, 0, headOffset, 0],
@@ -227,14 +291,15 @@ public func Qwen4LinearAttention(
     [1, tokenLength, valueHeads], offset: [0, 0, convDim + valueDim + valueHeads],
     strides: [tokenLength * width, width, 1])
   let recurrent = GatedDelta(
-    logDecay: true, queryKeyL2Norm: true,
+    logDecay: true, stateCheckpointCount: stateCheckpointCount, queryKeyL2Norm: true,
     queryScale: 1 / Float(headDim).squareRoot(), sigmoidBeta: true, softplusGate: true,
     name: "\(prefix).gated_delta")(
       queries: split(0, heads: keyHeads), keys: split(keyHeads, heads: keyHeads),
       values: split(2 * keyHeads, heads: valueHeads), gate: a, beta: beta,
       state: recurrentState, gateBias: dtBias, gateScale: decayScale)
   let stateWrite = recurrent.state.moved(
-    to: recurrentStateNext.reshaped(.NHWC(1, valueHeads, headDim, headDim)))
+    to: recurrentStateNext.reshaped(
+      .NHWC(1, (stateCheckpointCount + 1) * valueHeads, headDim, headDim)))
   // The reference gated norm normalizes in FP32 and gates with sigmoid (output_gate_type).
   let gated = RMSNormGated(
     epsilon: configuration.normEpsilon, axis: [2], sigmoid: true, name: "\(prefix).norm")(
@@ -287,7 +352,7 @@ private func Qwen4Indexer<FloatType: TensorNumeric>(
   let pooledWrite = RMSNormCmul(
     epsilon: configuration.normEpsilon, axis: [3], name: "\(prefix).k_layernorm")(
       keys.to(.Float32).reduced(.mean, axis: [1]).to(FloatType.dataType)
-        .reshaped(.NHWC(1, newPools, 1, dim)), poolRotary
+        .reshaped(newPools > 0 ? [1, newPools, 1, dim] : [0], format: .NHWC), poolRotary
     ).reshaped([newPools, dim], format: .NHWC).moved(
       to: pooledCache.reshaped(
         [newPools, dim], offset: [firstPool, 0], strides: [dim, 1], format: .NHWC),
@@ -388,9 +453,10 @@ public func Qwen4Attention<FloatType: TensorNumeric>(
 /// MoERouting's softmax scoring takes the top 8 of the softmax over every expert and renormalizes
 /// them (the converter stores a zero selection bias). The shared expert joins the routed dispatch
 /// (`experts-0-2` / `-0-3`, `experts.down_proj-0-1`) and its output is scaled by
-/// `sigmoid(shared_expert_gate(x))`.
+/// `sigmoid(shared_expert_gate(x))`. When the routed experts stream, the shared expert
+/// runs separately while the pool fetches missing weights.
 public func Qwen4MoE(
-  prefix: String, x: Model.IO, tokenLength: Int,
+  prefix: String, x: Model.IO, tokenLength: Int, residentSlots: Int? = nil,
   configuration: Qwen4ModelConfiguration = .qwen4_35BA3B
 ) -> Model.IO {
   precondition(configuration.sharedIntermediateSize == configuration.expertIntermediateSize)
@@ -403,20 +469,68 @@ public func Qwen4MoE(
     scoring: .softmax, name: "\(prefix).routing")(
       logits.reshaped([tokenLength, experts], offset: [0, 0], strides: [experts + 1, 1]), bias, x)
   let pairs = tokenLength * configuration.routedExperts
-  let hidden = SegmentedSwiGLU(
-    segments: experts, count: configuration.expertIntermediateSize,
-    sharedExpertFused: true, name: "\(prefix).experts")([
-      routing[0], routing[3], routing[4], routing[1].reshaped([pairs, 1]), x,
-    ])
-  let down = SegmentedDense(
-    segments: experts, count: configuration.hiddenSize, noBias: true,
-    sharedExpertFused: true, name: "\(prefix).experts.down_proj")(
-      hidden[0], routing[3], routing[4], hidden[1])
+  let routed: Model.IO
+  let shared: Model.IO
+  if let residentSlots, residentSlots < experts {
+    precondition(residentSlots >= configuration.routedExperts)
+    let gateWeight = Parameter<Float>(
+      .GPU(0),
+      .HWC(
+        configuration.expertCount, configuration.expertIntermediateSize, configuration.hiddenSize),
+      name: "\(prefix).experts.streaming_gate")()
+    let upWeight = Parameter<Float>(
+      .GPU(0),
+      .HWC(
+        configuration.expertCount, configuration.expertIntermediateSize, configuration.hiddenSize),
+      name: "\(prefix).experts.streaming_up")()
+    let downWeight = Parameter<Float>(
+      .GPU(0),
+      .HWC(
+        configuration.expertCount, configuration.hiddenSize, configuration.expertIntermediateSize),
+      name: "\(prefix).experts.down_proj")()
+    let resident = MoEWeightStreaming(
+      residentSlots: residentSlots, routingWidth: configuration.routedExperts,
+      name: "\(prefix).expert_streaming")([
+        routing[3], routing[4], routing[1].reshaped([pairs, 1]), gateWeight, upWeight,
+        downWeight,
+      ])
+    let sharedHidden = SwiGLU(
+      count: configuration.sharedIntermediateSize,
+      name: "\(prefix).shared_experts")(x)
+    // Only the streaming operation emits a graph node. Its individual output views do not.
+    sharedHidden.add(dependencies: [resident])
+    shared = Dense(
+      count: configuration.hiddenSize, noBias: true, name: "\(prefix).shared_experts.down_proj")(
+        sharedHidden)
+    let hidden = SegmentedSwiGLU(
+      segments: 0, count: configuration.expertIntermediateSize,
+      functional: true, name: "\(prefix).experts.functional")([
+        routing[0], resident[0], resident[1], resident[3], resident[4], resident[2],
+      ])
+    hidden.add(dependencies: [shared])
+    routed = SegmentedDense(
+      segments: 0, count: configuration.hiddenSize, noBias: true, functional: true,
+      name: "\(prefix).experts.functional.down_proj")([
+        hidden, resident[0], resident[1], resident[5],
+      ])
+  } else {
+    let hidden = SegmentedSwiGLU(
+      segments: experts, count: configuration.expertIntermediateSize,
+      sharedExpertFused: true, name: "\(prefix).experts")([
+        routing[0], routing[3], routing[4], routing[1].reshaped([pairs, 1]), x,
+      ])
+    let down = SegmentedDense(
+      segments: experts, count: configuration.hiddenSize, noBias: true,
+      sharedExpertFused: true, name: "\(prefix).experts.down_proj")(
+        hidden[0], routing[3], routing[4], hidden[1])
+    routed = down[0]
+    shared = down[1]
+  }
   // Each token's routed rows, plus its shared expert row scaled by the sigmoid of the shared gate.
   let sharedGate = logits.reshaped(
     [tokenLength, 1], offset: [0, experts], strides: [experts + 1, 1])
   return ScatterAdd(count: tokenLength, countPerOutput: configuration.routedExperts)(
-    down[0], routing[2], down[1], sharedGate
+    routed, routing[2], shared, sharedGate
   ).reshaped([tokenLength, configuration.hiddenSize])
 }
 
@@ -430,6 +544,7 @@ public func Qwen4MoE(
 public func Qwen4PLE<FloatType: TensorNumeric>(
   _ dataType: FloatType.Type, prefix: String, streams: Model.IO, embeddings: Model.IO,
   convState: Model.IO, convStateNext: Model.IO, tokenLength: Int,
+  stateCheckpointCount: Int = 0,
   configuration: Qwen4ModelConfiguration = .qwen4_35BA3B
 ) -> Model.IO {
   let hc = configuration.hcCount
@@ -451,11 +566,14 @@ public func Qwen4PLE<FloatType: TensorNumeric>(
   let normalized = Qwen4GroupedRMSNorm(
     name: "\(prefix).norm_conv", x: gated, groups: hc, configuration: configuration)
   let taps = configuration.pleConvTaps
-  let conv = CausalConvolution(kernelSize: taps, silu: true, name: "\(prefix).conv1d")(
-    normalized.to(FloatType.dataType).reshaped([tokenLength, configuration.hcHiddenSize]),
-    previousRows: convState)
+  let conv = CausalConvolution(
+    kernelSize: taps, silu: true, stateCheckpointCount: stateCheckpointCount,
+    name: "\(prefix).conv1d")(
+      normalized.to(FloatType.dataType).reshaped([tokenLength, configuration.hcHiddenSize]),
+      previousRows: convState)
   let convWrite = conv.nextRows.moved(
-    to: convStateNext.reshaped(.NHWC(1, taps - 1, 1, configuration.hcHiddenSize)))
+    to: convStateNext.reshaped(
+      .NHWC(1, taps - 1 + stateCheckpointCount, 1, configuration.hcHiddenSize)))
   let out = gated + conv.output.to(.Float32).reshaped([tokenLength, hc, hidden])
   out.add(dependencies: [convWrite])
   return out
@@ -478,13 +596,21 @@ public func Qwen4PLE<FloatType: TensorNumeric>(
 /// key-value head's `[key | value]` cache, the indexer cache and the pooled cache
 /// (Qwen4Attention). Outputs: logits for the last `logitTokenLength` tokens, then each layer's
 /// FP32 streams `[T, hc * hidden]` when `outputResiduals` is set.
+/// With DFlash2, concatenate the last `draftFeatureLength` mixed inputs from the five capture
+/// layers in `FloatType`. Multi-row verification keeps recurrent and convolution states per row.
 public func Qwen4CausalLM<FloatType: TensorNumeric>(
   _ dataType: FloatType.Type, tokenLength: Int, cachedTokenLength: Int = 0,
   logitTokenLength: Int = 1, layers: Int? = nil, outputResiduals: Bool = false,
+  draftFeatureLength: Int = 0,
   configuration: Qwen4ModelConfiguration = .qwen4_35BA3B
 ) -> Model {
   precondition(logitTokenLength >= 1 && logitTokenLength <= tokenLength)
+  precondition((0...tokenLength).contains(draftFeatureLength))
+  let checkpoints = draftFeatureLength > 0 ? logitTokenLength - 1 : 0
   let layers = layers ?? configuration.layers
+  let taps = draftFeatureLength > 0 ? Qwen4DFlash2Configuration.qwen4_35BA3B.targetLayers : []
+  precondition(taps.allSatisfy { $0 < layers })
+  var features = [Model.IO]()
   precondition(layers >= 1 && layers <= configuration.layers)
   let hc = configuration.hcCount
   let hidden = configuration.hiddenSize
@@ -549,7 +675,7 @@ public func Qwen4CausalLM<FloatType: TensorNumeric>(
         + Qwen4PLE(
           dataType, prefix: "\(prefix).ple", streams: streams.reshaped([tokenLength, hc, hidden]),
           embeddings: ngram, convState: layerInputs[0], convStateNext: layerInputs[1],
-          tokenLength: tokenLength, configuration: configuration
+          tokenLength: tokenLength, stateCheckpointCount: checkpoints, configuration: configuration
         ).reshaped([tokenLength, hc * hidden])
       layerInputs.removeFirst(2)
     }
@@ -560,12 +686,20 @@ public func Qwen4CausalLM<FloatType: TensorNumeric>(
       streams = updatedStreams
     }
     let x = attentionResidual.input
+    if taps.contains(layerIndex) {
+      // Qwen4 drafts from the learned mix read by the next layer's attention.
+      features.append(
+        x.reshaped(
+          [draftFeatureLength, hidden], offset: [tokenLength - draftFeatureLength, 0],
+          strides: [hidden, 1]))
+    }
     let attention: Model.IO
     if configuration.isLinearAttentionLayer(layerIndex) {
       attention = Qwen4LinearAttention(
         prefix: "\(prefix).linear_attn", x: x, convState: layerInputs[0],
         recurrentState: layerInputs[1], convStateNext: layerInputs[2],
-        recurrentStateNext: layerInputs[3], tokenLength: tokenLength, configuration: configuration)
+        recurrentStateNext: layerInputs[3], tokenLength: tokenLength,
+        stateCheckpointCount: checkpoints, configuration: configuration)
     } else {
       attention = Qwen4Attention(
         dataType, prefix: "\(prefix).self_attn", x: x, rotary: rotary,
@@ -581,7 +715,7 @@ public func Qwen4CausalLM<FloatType: TensorNumeric>(
     streams = mlpResidual.updatedStreams!
     let moe = Qwen4MoE(
       prefix: "\(prefix).mlp", x: mlpResidual.input, tokenLength: tokenLength,
-      configuration: configuration)
+      residentSlots: configuration.expertResidentSlots[layerIndex], configuration: configuration)
     pending = (moe, mlpResidual.writeGate!)
     if outputResiduals {
       residuals.append(
@@ -601,6 +735,11 @@ public func Qwen4CausalLM<FloatType: TensorNumeric>(
     hasWriteGate: false, outputDataType: FloatType.dataType, configuration: configuration)
   let logits = Dense(count: configuration.vocabularySize, noBias: true, name: "lm_head")(
     mixer.input)
+  if !features.isEmpty {
+    let concat = Concat(axis: 1)
+    concat.flags = [.disableOpt]
+    residuals.append(concat(features))
+  }
   return Model(inputs, [logits] + residuals)
 }
 
